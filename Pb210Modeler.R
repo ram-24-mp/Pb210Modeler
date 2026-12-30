@@ -6,7 +6,7 @@ script_version <- "1.2"
 
 required_packages <- c(
   "jsonlite", "readxl", "writexl", "ggplot2",
-  "scales", "segmented"
+  "scales", "segmented","rstudioapi"
 )
 
 min_versions <- c(
@@ -188,7 +188,41 @@ check_outdated_packages(min_versions)
 load_required_packages(required_packages)
 check_for_script_update(script_version)
 # clean workspace
-rm(list = ls(all.names = TRUE))
+read_bool <- function(prompt) {
+  
+  repeat {
+    answer <- tolower(trimws(readline(prompt)))
+    
+    if (answer %in% c("true", "t", "yes", "y", "1")) {
+      return(TRUE)
+    }
+    
+    if (answer %in% c("false", "f", "no", "n", "0")) {
+      return(FALSE)
+    }
+    
+    cat("Invalid response. Please enter True or False.\n")
+  }
+}
+to_clear=read_bool("Clear R environment? (True or False) ")
+if (to_clear==TRUE){
+  rm(list = ls(all.names = TRUE))
+}
+script_env <- parent.frame()
+# Reset optional objects that must belong to this run.
+# This prevents objects from a previous run being reused accidentally.
+
+zi_correction_table <- NULL
+interval_thicknesses_list <- NULL
+C1_model_list <- NULL
+decay_summary <- NULL
+model_summaries_porosity <- NULL
+hit_background <- NULL
+
+# Reset optional model-summary objects as well.
+model_summaries_C0CA_activity <- NULL
+model_summaries_surf_tot_activity <- NULL
+
 #useful functions
 dynamic_scale <- function(table, column_name, n_breaks = 10,
                           axis = "x", reverse = FALSE) {
@@ -292,37 +326,97 @@ read_bool <- function(prompt) {
     cat("Invalid response. Please enter True or False.\n")
   }
 }
-# make a numeric date
-day=as.numeric(readline(prompt = "Enter Day "))
-month=as.numeric(readline(prompt = "Enter Month "))
-year=as.numeric(readline(prompt = "Enter Year "))
-
-# Construct actual calendar date
-collection_date = as.Date(
-  sprintf("%04d-%02d-%02d", year, month, day)
-)
-numeric_date=decimal_year(collection_date)
-
-interval_constant=read_bool("Is your interval thickness constant (True or False) ")
-# core dimensions, in cm
-if (interval_constant==TRUE){
-  print ("Diameter 10.0 +/- 0.1 cm, Interval Thickness 1 cm")
-dim_defaults=read_bool("Accept Core Dimension Defaults (True or False) ")
-if (dim_defaults==TRUE){
-  internal_diameter=10.0
-  internal_diameter_uncer=0.1
-  surface_area=pi*( internal_diameter/2)^2
-  surface_area_uncer=pi*internal_diameter*internal_diameter_uncer/2
-  interval_thickness=1
-} else {
-  internal_diameter=as.numeric(readline(prompt = "Enter Diameter (default 10.0) "))
-  internal_diameter_uncer=as.numeric(readline(prompt = "Enter Uncertainty (default 0.1) "))
-  surface_area=pi*( internal_diameter/2)^2
-  surface_area_uncer=pi*internal_diameter*internal_diameter_uncer/2
-  interval_thickness=as.numeric(readline(prompt = "Enter Interval Thickness (default 1) "))
+validate_CFCS_model <- function(model) {
+  
+  if (is.null(model)) {
+    return(FALSE)
+  }
+  
+  model_summary <- tryCatch(
+    summary(model),
+    error = function(e) NULL
+  )
+  
+  if (is.null(model_summary)) {
+    return(FALSE)
+  }
+  
+  coefficients <- model_summary$coefficients
+  
+  if (is.null(coefficients) ||
+      nrow(coefficients) < 2 ||
+      !all(c("Estimate", "Std. Error") %in%
+           colnames(coefficients))) {
+    
+    return(FALSE)
+  }
+  
+  slope <- coefficients[2, "Estimate"]
+  slope_error <- coefficients[2, "Std. Error"]
+  
+  is.finite(slope) &&
+    slope < 0 &&
+    is.finite(slope_error) &&
+    slope_error >= 0
 }
-core_length=as.numeric(readline(prompt = "Enter Core Length "))
-
+# Validate paired numeric measurements.
+# Each pair must be either:
+#   - two finite values above the specified minimum, or
+#   - two missing values, if allow_missing = TRUE.
+valid_positive_pairs <- function(data,
+                                 expected_cols,
+                                 allow_missing = TRUE,
+                                 minimum = 0) {
+  
+  if (is.null(data) ||
+      nrow(data) < 1 ||
+      ncol(data) != expected_cols) {
+    return(FALSE)
+  }
+  
+  numeric_data <- tryCatch(
+    as.matrix(data),
+    error = function(e) NULL
+  )
+  
+  if (is.null(numeric_data) ||
+      !is.numeric(numeric_data)) {
+    return(FALSE)
+  }
+  
+  if (any(is.infinite(numeric_data))) {
+    return(FALSE)
+  }
+  
+  pair_starts <- seq.int(1, expected_cols, by = 2)
+  
+  for (j in pair_starts) {
+    
+    values <- numeric_data[, j]
+    uncertainties <- numeric_data[, j + 1]
+    
+    both_missing <- is.na(values) & is.na(uncertainties)
+    
+    both_valid <- (
+      is.finite(values) &
+        is.finite(uncertainties) &
+        values > minimum &
+        uncertainties > minimum
+    )
+    
+    row_valid <- both_valid
+    
+    if (allow_missing) {
+      row_valid <- row_valid | both_missing
+    }
+    
+    if (!all(row_valid)) {
+      return(FALSE)
+    }
+  }
+  
+  TRUE
+}
 # Pb-210 constants: Source DDEP, 2010
 half_life= 22.23
 half_life_uncer=0.12
@@ -331,8 +425,188 @@ decay_const_uncer= decay_const*(0.12/22.23*100)/100
 # DDEP year convention
 days_per_year <- 365.242198
 
+collection_date_valid=FALSE
+while (collection_date_valid==FALSE){
+# make a numeric date
+day_valid=FALSE
+while(day_valid==FALSE){
+day=as.numeric(readline(prompt = "Enter Day "))
+if (length(day) == 1 &&
+    is.finite(day) &&
+    day == floor(day) &&
+    day >= 1 &&
+    day <= 31) {
+  day_valid <- TRUE
+} else {
+  cat("Invalid day! Enter a whole number between 1 and 31.\n")
+}
+}
+month_valid=FALSE
+while (month_valid==FALSE){
+month=as.numeric(readline(prompt = "Enter Month "))
+if (length(month) == 1 &&
+    is.finite(month) &&
+    month == floor(month) &&
+    month >= 1 &&
+    month <= 12) {
+  month_valid <- TRUE
+} else {
+  cat("Invalid month! Enter a whole number between 1 and 12.\n")
+}
+}
+year_valid=FALSE
+while (year_valid==FALSE){
+year=as.numeric(readline(prompt = "Enter Year "))
+if (length(year) == 1 &&
+    is.finite(year) &&
+    year == floor(year) &&
+    year >= 1900 &&
+    year <= 2200) {
+  year_valid <- TRUE
+} else {
+  cat("Invalid year!")
+}
+
+}
+# Construct actual calendar date
+collection_date = as.Date(
+  sprintf("%04d-%02d-%02d", year, month, day)
+)
+numeric_date=decimal_year(collection_date)
+if (is.na(collection_date)){
+  print("invalid date assignment")
+}else{
+  collection_date_valid=TRUE
+}
+}
+interval_constant <- read_bool(
+  "Is your interval thickness constant (True or False) "
+)
+
+# Core dimensions, in cm
+if (interval_constant == TRUE) {
+  
+  finished_dimensions <- FALSE
+  
+  while (!finished_dimensions) {
+    
+    print("Diameter 10.0 +/- 0.1 cm, Interval Thickness 1 cm")
+    
+    dim_defaults <- read_bool(
+      "Accept Core Dimension Defaults (True or False) "
+    )
+    
+    if (dim_defaults == TRUE) {
+      
+      internal_diameter <- 10.0
+      internal_diameter_uncer <- 0.1
+      interval_thickness <- 1
+      
+    } else {
+      
+      # Validate internal diameter
+      diameter_valid <- FALSE
+      
+      while (!diameter_valid) {
+        
+        diameter_input <- as.numeric(
+          readline(prompt = "Enter Diameter (default 10.0): ")
+        )
+        
+        if (length(diameter_input) == 1 &&
+            is.finite(diameter_input) &&
+            diameter_input > 0) {
+          
+          internal_diameter <- diameter_input
+          diameter_valid <- TRUE
+          
+        } else {
+          print("Invalid diameter! Enter a finite positive number.")
+        }
+      }
+      
+      # Validate internal diameter uncertainty
+      diameter_uncer_valid <- FALSE
+      
+      while (!diameter_uncer_valid) {
+        
+        diameter_uncer_input <- as.numeric(
+          readline(prompt = "Enter Diameter Uncertainty (default 0.1): ")
+        )
+        
+        if (length(diameter_uncer_input) == 1 &&
+            is.finite(diameter_uncer_input) &&
+            diameter_uncer_input >= 0) {
+          
+          internal_diameter_uncer <- diameter_uncer_input
+          diameter_uncer_valid <- TRUE
+          
+        } else {
+          print("Invalid diameter uncertainty! Enter a finite non-negative number.")
+        }
+      }
+      
+      # Validate interval thickness
+      thickness_valid <- FALSE
+      
+      while (!thickness_valid) {
+        
+        thickness_input <- as.numeric(
+          readline(prompt = "Enter Interval Thickness (default 1): ")
+        )
+        
+        if (length(thickness_input) == 1 &&
+            is.finite(thickness_input) &&
+            thickness_input > 0) {
+          
+          interval_thickness <- thickness_input
+          thickness_valid <- TRUE
+          
+        } else {
+          print("Invalid interval thickness! Enter a finite positive number.")
+        }
+      }
+    }
+    
+    # Calculate surface area and its uncertainty
+    surface_area <- pi * (internal_diameter / 2)^2
+    
+    surface_area_uncer <-
+      pi * internal_diameter * internal_diameter_uncer / 2
+    
+    # Validate core length
+    core_length_valid <- FALSE
+    
+    while (!core_length_valid) {
+      
+      core_length_input <- as.numeric(
+        readline(prompt = "Enter Core Length: ")
+      )
+      
+      if (length(core_length_input) == 1 &&
+          is.finite(core_length_input) &&
+          core_length_input > 0) {
+        
+        core_length <- core_length_input
+        core_length_valid <- TRUE
+        
+      } else {
+        print("Invalid core length! Enter a finite positive number.")
+      }
+    }
+  
+
+n_intervals_exact <- core_length / interval_thickness
+
+if (abs(n_intervals_exact - round(n_intervals_exact)) > 1e-8) {
+  print("Core length must be an exact multiple of interval thickness.")
+}else{
+  finished_dimensions=TRUE
+}
+}
+
 # masses
-# dry bulk density g cm^-3 & corresponding uncertainty columns are provided by user. Data must be entered with empty row between each entry
+# dry bulk density g cm^-3 & corresponding uncertainty columns are provided by user.
 mass_table=array(data=NA, dim=c((((core_length*2)/interval_thickness)+1), 11), dimnames=list(NULL, c("Top of Interval z(i) cm", "Mid Depth zi cm","Interval Thickness delta zi cm","Dry Bulk Density DBD gcm^-3","Dry Bulk Density Uncertainty u(DBD) gcm^-3","Aerial Dry Mass delta mi/S gcm^-2","Aerial Dry Mass Uncertainty u(delta mi/S) gcm^-2","Cumulative Mass Depth Layer m(i) gcm^-2","Cumulative Mass Depth Layer Uncertainty u(m(i)) gcm^-2","Mass Depth Section mi gcm^-2","Mass Depth Section Uncertainty u(mi) gcm^-2")))
 dimnames(mass_table)[[2]] <- gsub("delta", "\u0394", dimnames(mass_table)[[2]])
 #populate z information
@@ -348,43 +622,171 @@ for (i in 1:nrow(mass_table)){
     }
   }
 }
-}else{ #if interval thickness is variable
-  how_many_thick=as.numeric(readline(prompt = "How many different interval thicknesses are used in the core? "))
-  interval_transitions_list=c()
-  for (i in 1:(how_many_thick-1)){
-      interval_transitions_list[i]=as.numeric(readline(prompt = paste("Enter interval thickness transition depth ", i, ": ")))
+}else { # if interval thickness is variable
+  
+  # Get and validate core length first
+  core_length_valid <- FALSE
+  
+  while (!core_length_valid) {
+    core_length <- as.numeric(
+      readline(prompt = "Enter Core Length: ")
+    )
+    
+    if (length(core_length) == 1 &&
+        is.finite(core_length) &&
+        core_length > 0) {
+      core_length_valid <- TRUE
+    } else {
+      print("Invalid core length! Enter a finite positive number.")
+    }
   }
-  interval_thicknesses_list=c()
-  for (i in 1:how_many_thick){
-    interval_thicknesses_list[i]=as.numeric(readline(prompt = paste("Enter interval thickness ", i, ": ")))
+  
+  # Get and validate number of interval thicknesses
+  thick_valid <- FALSE
+  
+  while (!thick_valid) {
+    how_many_thick <- as.numeric(
+      readline(prompt = "How many different interval thicknesses are used in the core? ")
+    )
+    
+    if (length(how_many_thick) == 1 &&
+        is.finite(how_many_thick) &&
+        how_many_thick == floor(how_many_thick) &&
+        how_many_thick >= 1 &&
+        how_many_thick < 7) {
+      thick_valid <- TRUE
+    } else {
+      print("Invalid number of interval thicknesses! Enter an integer from 1 to 6.")
+    }
   }
-  print ("Diameter 10.0 +/- 0.1 cm")
-  dim_defaults=read_bool("Accept Core Dimension Defaults (True or False) ")
-  if (dim_defaults==TRUE){
-    internal_diameter=10.0
-    internal_diameter_uncer=0.1
-    surface_area=pi*( internal_diameter/2)^2
-    surface_area_uncer=pi*internal_diameter*internal_diameter_uncer/2
+  
+  # Get and validate transition depths
+  interval_transitions_list <- numeric(0)
+  
+  if (how_many_thick > 1) {
+    
+    for (i in seq_len(how_many_thick - 1)) {
+      
+      transition_valid <- FALSE
+      
+      while (!transition_valid) {
+        
+        transition <- as.numeric(
+          readline(
+            prompt = paste("Enter interval thickness transition depth ", i, ": ")
+          )
+        )
+        
+        previous_transition <- if (i == 1) {
+          0
+        } else {
+          interval_transitions_list[i - 1]
+        }
+        
+        if (length(transition) == 1 &&
+            is.finite(transition) &&
+            transition > previous_transition &&
+            transition < core_length) {
+          
+          interval_transitions_list[i] <- transition
+          transition_valid <- TRUE
+          
+        } else {
+          print("Invalid transition depth! Enter a finite depth greater than the previous transition and less than the core length.")
+        }
+      }
+    }
+  }
+  
+  # Get and validate interval thicknesses
+  interval_thicknesses_list <- numeric(how_many_thick)
+  
+  for (i in seq_len(how_many_thick)) {
+    
+    thick_valid <- FALSE
+    
+    while (!thick_valid) {
+      
+      thickness <- as.numeric(
+        readline(prompt = paste("Enter interval thickness ", i, ": "))
+      )
+      
+      if (length(thickness) == 1 &&
+          is.finite(thickness) &&
+          thickness > 0) {
+        
+        interval_thicknesses_list[i] <- thickness
+        thick_valid <- TRUE
+        
+      } else {
+        print("Interval thickness invalid! Enter a finite positive number.")
+      }
+    }
+  }
+  
+  print("Diameter 10.0 +/- 0.1 cm")
+  
+  dim_defaults <- read_bool(
+    "Accept Core Dimension Defaults (True or False) "
+  )
+  
+  if (dim_defaults == TRUE) {
+    
+    internal_diameter <- 10.0
+    internal_diameter_uncer <- 0.1
     
   } else {
-    internal_diameter=as.numeric(readline(prompt = "Enter Diameter (default 10.0) "))
-    internal_diameter_uncer=as.numeric(readline(prompt = "Enter Uncertainty (default 0.1) "))
-    surface_area=pi*( internal_diameter/2)^2
-    surface_area_uncer=pi*internal_diameter*internal_diameter_uncer/2
     
+    # Validate internal diameter
+    diameter_valid <- FALSE
+    
+    while (!diameter_valid) {
+      
+      diameter_input <- as.numeric(
+        readline(prompt = "Enter Diameter (default 10.0): ")
+      )
+      
+      if (length(diameter_input) == 1 &&
+          is.finite(diameter_input) &&
+          diameter_input > 0) {
+        
+        internal_diameter <- diameter_input
+        diameter_valid <- TRUE
+        
+      } else {
+        print("Invalid diameter! Enter a finite positive number.")
+      }
+    }
+    
+    # Validate internal diameter uncertainty
+    diameter_uncer_valid <- FALSE
+    
+    while (!diameter_uncer_valid) {
+      
+      diameter_uncer_input <- as.numeric(
+        readline(prompt = "Enter Diameter Uncertainty (default 0.1): ")
+      )
+      
+      if (length(diameter_uncer_input) == 1 &&
+          is.finite(diameter_uncer_input) &&
+          diameter_uncer_input >= 0) {
+        
+        internal_diameter_uncer <- diameter_uncer_input
+        diameter_uncer_valid <- TRUE
+        
+      } else {
+        print("Invalid diameter uncertainty! Enter a finite non-negative number.")
+      }
+    }
   }
-  interval_thickness=interval_thicknesses_list[1]
-  core_length=as.numeric(readline(prompt = "Enter Core Length "))
   
-  # Pb-210 constants: Source DDEP, 2010
-  half_life= 22.23
-  half_life_uncer=0.12
-  decay_const=log(2)/half_life
-  decay_const_uncer= decay_const*(0.12/22.23*100)/100
-  # DDEP year convention
-  days_per_year <- 365.242198
+  # Calculate surface area and its uncertainty
+  surface_area <- pi * (internal_diameter / 2)^2
   
+  surface_area_uncer <-
+    pi * internal_diameter * internal_diameter_uncer / 2
   
+  interval_thickness <- interval_thicknesses_list[1]
   
   interval_thicknesses <- unlist(interval_thicknesses_list)
   interval_transitions <- unlist(interval_transitions_list)
@@ -414,7 +816,12 @@ for (i in 1:nrow(mass_table)){
     start <- bounds[i]
     end   <- bounds[i + 1]
     
-    seg_bounds <- seq(from = start, to = end - 1e-9, by = t)
+    n_segment_intervals <- ceiling((end - start) / t)
+    
+    seg_bounds <- c(
+      start + (seq_len(n_segment_intervals) - 1) * t,
+      end
+    )
     if (tail(seg_bounds, 1) < end) {
       seg_bounds <- c(seg_bounds, end)
     }
@@ -442,12 +849,73 @@ for (i in 1:nrow(mass_table)){
 
 #load in mass information
 # Define the path to your Excel file
-print("select mass data")
-file_path=file.choose()
-# Read the Excel file
-mass_data <- read_excel(file_path, col_names = TRUE, col_types = "numeric", .name_repair = "unique_quiet")
-mass_data=as.data.frame(mass_data)
+mass_form_correct <- FALSE
 
+while (!mass_form_correct) {
+  
+  print("Select mass data")
+  
+  file_path <- file.choose()
+  
+  mass_data <- tryCatch(
+    read_excel(
+      file_path,
+      col_names = TRUE,
+      col_types = "numeric",
+      .name_repair = "unique_quiet"
+    ),
+    error = function(e) {
+      cat(
+        "Could not read the selected mass-data file: ",
+        conditionMessage(e),
+        "\n",
+        sep = ""
+      )
+      NULL
+    }
+  )
+  
+  if (is.null(mass_data)) {
+    next
+  }
+  
+  mass_data <- as.data.frame(mass_data)
+  
+  if (ncol(mass_data) != 2) {
+    print("Mass data must contain exactly two columns.")
+    next
+  }
+  
+  if (!valid_positive_pairs(
+    mass_data,
+    expected_cols = 2,
+    allow_missing = TRUE,
+    minimum = 0
+  )) {
+    print(
+      paste(
+        "Each mass-data row must contain either two finite positive values",
+        "or two missing values."
+      )
+    )
+    next
+  }
+  
+  if (nrow(mass_data) < 1 ||
+      !is.finite(as.numeric(mass_data[1, 1])) ||
+      as.numeric(mass_data[1, 1]) <= 0 ||
+      !is.finite(as.numeric(mass_data[1, 2])) ||
+      as.numeric(mass_data[1, 2]) <= 0) {
+    
+    print(
+      "Surface dry bulk density and its uncertainty must both be finite and positive."
+    )
+    next
+  }
+  
+  length_mass_data <- nrow(mass_data)
+  mass_form_correct <- TRUE
+}
 for (i in 1:nrow(mass_table)){
   if (i %% 2 == 0){
     mass_table[i,4]=mass_data[(i/2),1]
@@ -547,12 +1015,80 @@ concentrations_table[,1]=mass_table[1:nrow(concentrations_table),2]
 concentrations_table[,12]=mass_table[1:nrow(concentrations_table),10]
 concentrations_table[,15]=mass_table[1:nrow(concentrations_table),8]
 # load in Pb-210 data, assign Alpha or Gamma methods, and fill activity data
-alpha_or_gamma=read_bool("Do you wish to enter Alpha data (True or False) ")
+supported_activity_known <- FALSE
+only_excess=read_bool("Do you only have excess Pb-210 activities? (True or False")
+if (only_excess==FALSE){
+alpha_or_gamma=read_bool("Do you wish to enter Alpha data? (True or False) ")
 if (alpha_or_gamma==TRUE){
-  print("select Alpha data")
-  file_path2=file.choose()
-  pb210_data <- read_excel(file_path2, col_names = TRUE, col_types = "numeric", .name_repair = "unique_quiet")
-  pb210_data=as.data.frame(pb210_data)
+  alpha_form_correct <- FALSE
+  
+  while (!alpha_form_correct) {
+    
+    print("Select Alpha data")
+    
+    file_path2 <- file.choose()
+    
+    pb210_data <- tryCatch(
+      read_excel(
+        file_path2,
+        col_names = TRUE,
+        col_types = "numeric",
+        .name_repair = "unique_quiet"
+      ),
+      error = function(e) {
+        cat(
+          "Could not read the selected alpha-data file: ",
+          conditionMessage(e),
+          "\n",
+          sep = ""
+        )
+        NULL
+      }
+    )
+    
+    if (is.null(pb210_data)) {
+      next
+    }
+    
+    pb210_data <- as.data.frame(pb210_data)
+    
+    if (ncol(pb210_data) != 2) {
+      print("Alpha data must contain exactly two columns.")
+      next
+    }
+    
+    if (nrow(pb210_data) > length_mass_data) {
+      print(
+        "Alpha data contain more measured intervals than the mass data."
+      )
+      next
+    }
+    
+    if (!valid_positive_pairs(
+      pb210_data,
+      expected_cols = 2,
+      allow_missing = TRUE,
+      minimum = 0
+    )) {
+      print(
+        paste(
+          "Each alpha-data row must contain either two finite positive values",
+          "or two missing values."
+        )
+      )
+      next
+    }
+    
+    alpha_form_correct <- TRUE
+  }
+  
+  # Truncate only after a valid file has been accepted.
+  n_alpha <- nrow(pb210_data)
+  
+  mass_table <- mass_table[seq_len(2 * n_alpha + 1),,drop = FALSE]
+  
+  concentrations_table <- concentrations_table[seq_len(2 * n_alpha),,drop = FALSE]
+  
   for (i in 1:nrow(concentrations_table)){
     if (i %% 2 == 0){
       concentrations_table[i,2]=pb210_data[(i/2),1]
@@ -566,7 +1102,6 @@ if (alpha_or_gamma==TRUE){
   #start of background auto detection
   background_table=matrix(nrow=nrow(pb210_data), ncol=3)
   background_table=as.data.frame(background_table)
-  pb210_data_auto_bkrnd=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("y","x", "x_uncertainty")))
   for (i in 1:nrow(concentrations_table)){
     if (i%%2==0){
       background_table[i/2,1]=concentrations_table[i,1]
@@ -574,11 +1109,16 @@ if (alpha_or_gamma==TRUE){
       background_table[i/2,3]=concentrations_table[i,3]
     }
   }
+  colnames(background_table)=c("depth","activity", "activity_uncertainty")
+  pb210_data_auto_bkrng <- as.data.frame(pb210_data)
   
-  pb210_data_auto_bkrng=pb210_data
-  pb210_data_auto_bkrng=as.data.frame(pb210_data_auto_bkrng)
-  pb210_data_auto_bkrng$X.2=na.omit(concentrations_table[,1])
-  pb210_data_auto_bkrng=as.data.frame(pb210_data_auto_bkrng)
+  measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+  
+  if (length(measured_rows) != nrow(pb210_data)) {
+    stop("Number of measured depth intervals does not match Pb-210 data rows.")
+  }
+  
+  pb210_data_auto_bkrng$X.2 <- concentrations_table[measured_rows, 1]
   
   #perform analysis
   detect_pb210_background <- function(x, y,
@@ -589,26 +1129,48 @@ if (alpha_or_gamma==TRUE){
                                       min_drop = NULL,       # optional: require mean(top)-mean(bottom) >= min_drop
                                       prefer_deep = TRUE) {
     
-    x <- as.numeric(x); y <- as.numeric(y)
+    x <- as.numeric(x)
+    y <- as.numeric(y)
+    
+    # Preserve original row positions when filtering missing data.
     ok <- is.finite(x) & is.finite(y)
-    x <- x[ok]; y <- y[ok]
+    original_idx <- which(ok)
     
-    o <- order(x)
-    x <- x[o]; y <- y[o]
-    
+    x <- x[ok]
+    y <- y[ok]
+    if (any(!is.finite(diff(x))) || any(diff(x) <= 0)) {
+      stop(
+        "Background detection requires strictly increasing, unique depth values.",
+        call. = FALSE
+      )
+    }
     n <- length(y)
     if (n < 2 * hmin + 1) {
       return(list(present = FALSE, idx = integer(0), reason = "too_few_points"))
     }
     
     # Default slope tolerance:
-    # take 10% of the absolute global slope, but never smaller than a noise-floor-based value.
+    # 10% of the absolute global slope, with a noise-based lower bound.
     if (is.null(slope_tol)) {
-      b_global <- coef(lm(y ~ x))[2]
-      # noise-floor: typical activity change over 1 cm due to scatter
-      noise_floor <- 0.25 * stats::mad(diff(y), constant = 1)  # dpm/g per step (~cm)
+      b_global <- unname(coef(lm(y ~ x))[2])
+      
+      # Noise floor: robust variability in adjacent activity slopes.
+      # Dividing by depth spacing gives units of dpm/g per cm,
+      # even when sample spacing is not perfectly uniform.
+      local_slopes <- diff(y) / diff(x)
+      local_slopes <- local_slopes[is.finite(local_slopes)]
+      
+      noise_floor <- if (length(local_slopes) >= 2) {
+        0.25 * stats::mad(local_slopes, constant = 1)
+      } else {
+        0
+      }
+      
+      if (!is.finite(noise_floor) || noise_floor < 0) {
+        noise_floor <- 0
+      }
+      
       slope_tol <- max(0.1 * abs(b_global), noise_floor)
-      if (!is.finite(slope_tol) || slope_tol <= 0) slope_tol <- noise_floor
     }
     
     # Optional mean-drop requirement default: 1 MAD of y
@@ -620,32 +1182,84 @@ if (alpha_or_gamma==TRUE){
     j_grid <- (hmin + 1):(n - hmin)
     
     rows <- lapply(j_grid, function(j) {
-      top <- 1:(j - 1)
+      
+      top <- 1:(j-1)
       bot <- j:n
       
-      fit_top <- lm(y[top] ~ x[top])
-      fit_bot <- lm(y[bot] ~ x[bot])
+      fit_top <- tryCatch(
+        lm(y[top] ~ x[top]),
+        error = function(e) NULL
+      )
+      
+      fit_bot <- tryCatch(
+        lm(y[bot] ~ x[bot]),
+        error = function(e) NULL
+      )
+      
+      if (is.null(fit_top) || is.null(fit_bot)) {
+        return(NULL)
+      }
       
       b_top <- unname(coef(fit_top)[2])
       b_bot <- unname(coef(fit_bot)[2])
       
-      se_top <- summary(fit_top)$coefficients[2, 2]
-      se_bot <- summary(fit_bot)$coefficients[2, 2]
+      se_top <- tryCatch(
+        summary(fit_top)$coefficients[2, 2],
+        error = function(e) NA_real_
+      )
+      
+      se_bot <- tryCatch(
+        summary(fit_bot)$coefficients[2, 2],
+        error = function(e) NA_real_
+      )
+      
+      p_flat <- tryCatch(
+        summary(fit_bot)$coefficients[2, 4],
+        error = function(e) NA_real_
+      )
       
       df_top <- length(top) - 2
       df_bot <- length(bot) - 2
       
-      # bottom slope == 0 test (want NOT significant)
-      t0 <- b_bot / se_bot
-      p_flat <- 2 * pt(abs(t0), df = df_bot, lower.tail = FALSE)
+      if (!all(is.finite(c(b_top, b_bot, se_top, se_bot, p_flat))) ||
+          se_top < 0 ||
+          se_bot < 0 ||
+          df_top <= 0 ||
+          df_bot <= 0) {
+        return(NULL)
+      }
       
-      # slope difference test (want significant)
-      tdiff <- (b_top - b_bot) / sqrt(se_top^2 + se_bot^2)
-      df_diff <- (se_top^2 + se_bot^2)^2 / ((se_top^4 / df_top) + (se_bot^4 / df_bot))
-      p_diff <- 2 * pt(abs(tdiff), df = df_diff, lower.tail = FALSE)
+      variance_sum <- se_top^2 + se_bot^2
+      
+      if (!is.finite(variance_sum) || variance_sum <= 0) {
+        return(NULL)
+      }
+      
+      tdiff <- (b_top - b_bot) / sqrt(variance_sum)
+      
+      denominator_df <-
+        (se_top^4 / df_top) +
+        (se_bot^4 / df_bot)
+      
+      if (!is.finite(denominator_df) || denominator_df <= 0) {
+        return(NULL)
+      }
+      
+      df_diff <- variance_sum^2 / denominator_df
+      
+      if (!is.finite(df_diff) || df_diff <= 0) {
+        return(NULL)
+      }
+      
+      p_diff <- 2 * pt(
+        abs(tdiff),
+        df = df_diff,
+        lower.tail = FALSE
+      )
       
       mu_top <- mean(y[top])
       mu_bot <- mean(y[bot])
+      
       drop <- mu_top - mu_bot
       
       data.frame(
@@ -655,19 +1269,34 @@ if (alpha_or_gamma==TRUE){
         n_bot = length(bot),
         slope_top = b_top,
         slope_bot = b_bot,
-        p_flat = p_flat,
         p_diff = p_diff,
+        p_flat=p_flat,
         drop = drop,
         abs_slope_bot = abs(b_bot)
       )
     })
     
+    rows <- Filter(Negate(is.null), rows)
+    
+    if (length(rows) == 0) {
+      return(list(
+        present = FALSE,
+        idx = integer(0),
+        reason = "no_valid_regression_candidates"
+      ))
+    }
     tab <- do.call(rbind, rows)
     
-    keep <- with(tab,
-                 abs_slope_bot <= slope_tol &
-                   p_diff <= alpha_diff &
-                   drop >= min_drop
+    keep <- with(
+      tab,
+      is.finite(abs_slope_bot) &
+        is.finite(p_flat) &
+        is.finite(p_diff) &
+        is.finite(drop) &
+        abs_slope_bot <= slope_tol &
+        p_flat >= alpha_flat &
+        p_diff <= alpha_diff &
+        drop >= min_drop
     )
     
     if (!any(keep)) {
@@ -681,11 +1310,16 @@ if (alpha_or_gamma==TRUE){
     }
     
     cand <- tab[keep, , drop = FALSE]
-    best <- cand[order(cand$j), ][1, , drop = FALSE]   # earliest passing j
+    
+    if (prefer_deep) {
+      best <- cand[which.max(cand$j), , drop = FALSE]
+    } else {
+      best <- cand[which.min(cand$j), , drop = FALSE]
+    }
     
     list(
       present = TRUE,
-      idx = best$j,            # index in x/y after sorting by depth
+      idx = original_idx[best$j],  # index in original input vectors
       x_at_start = best$x_at_start,
       slope_bot = best$slope_bot,
       slope_tol = slope_tol,
@@ -708,10 +1342,22 @@ if (alpha_or_gamma==TRUE){
     cat("Suggested background activity begins at index:", suggested_background_index, "\n")
     print("Arithmetic Mean & Standard Error")
     print("Pb-210 Background Activity (dpm/g)")
-    print(mean(pb210_data_auto_bkrng[res$idx:length(pb210_data_auto_bkrng[,1]), 1]))
-    print("Pb-210 Background Activity Uncertainty (dpm/g)")
-    length_finder_1=length(pb210_data_auto_bkrng[res$idx:length(pb210_data_auto_bkrng[,1]), 1])
-    print(sd(pb210_data_auto_bkrng[res$idx:length(pb210_data_auto_bkrng[,1]), 1])/sqrt(length_finder_1))
+    background_values <- pb210_data_auto_bkrng[
+      res$idx:nrow(pb210_data_auto_bkrng), 1
+    ]
+    
+    background_values <- background_values[is.finite(background_values)]
+    
+    if (length(background_values) < 2) {
+      warning("Too few valid measurements to calculate background uncertainty.")
+    } else {
+      cat("Arithmetic Mean & Standard Error\n")
+      cat("Pb-210 Background Activity (dpm/g)\n")
+      print(mean(background_values))
+      
+      cat("Pb-210 Background Activity Uncertainty (dpm/g)\n")
+      print(sd(background_values) / sqrt(length(background_values)))
+    }
   } else {
     cat("Background not detected.\n")
   }
@@ -719,45 +1365,55 @@ if (alpha_or_gamma==TRUE){
   
   
   while (accept_background_determination==FALSE){
-    points_to_view=as.numeric(readline(prompt = "How many datapoints do you wish to view for background determination? "))
-    con_tab_rows=nrow(concentrations_table)
-    points_to_view2=2*points_to_view
-    start_row_view=con_tab_rows-points_to_view2
-    row_name_indexs=seq(1:nrow(concentrations_table))
-    row_name_indexs=row_name_indexs[start_row_view:nrow(concentrations_table)]
-    row_name_indexs=list(as.character(row_name_indexs))
-    background_determination_table=array(concentrations_table[start_row_view:con_tab_rows,2], dim=c(points_to_view2+1,1), dimnames=c(row_name_indexs,"Activity"))
-    background_determination_table=na.omit(background_determination_table)
-    attributes(background_determination_table)$na.action <- NULL
-    background_determination_table_subset <- background_determination_table[2:nrow(background_determination_table), ]
-    # Convert to data frame
-    df <- as.data.frame(background_determination_table_subset)
-    # Rename the column
-    colnames(df) <- "Pb-210 Activity (dpm/g)"
-    # Print the data frame
-    print(df)
-    background_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y", "x_uncertainty")))
-    for (i in 1:nrow(concentrations_table)){
-      if (i%%2==0){
-        background_table[i/2,1]=concentrations_table[i,2]
-        background_table[i/2,2]=concentrations_table[i,1]
-        background_table[i/2,3]=concentrations_table[i,3]
-      }
-    }
+    points_to_view <- as.numeric(
+      readline(
+        prompt = "How many datapoints do you wish to view for background determination? "
+      )
+    )
     
-    background_table=as.data.frame(background_table)
+    if (length(points_to_view) != 1 ||
+        !is.finite(points_to_view) ||
+        points_to_view != floor(points_to_view) ||
+        points_to_view < 1 ||
+        points_to_view > length(measured_rows)) {
+      cat("Enter a valid whole number of measured intervals.\n")
+      next
+    }
+    # Select the requested number of most recent measured intervals.
+    # Use measured rows directly so that missing values remain visible.
+    viewed_rows <- tail(measured_rows, points_to_view)
+    
+    background_determination_table <- data.frame(
+      Measured_Interval = match(
+        viewed_rows,
+        measured_rows
+      ),
+      Activity = as.numeric(
+        concentrations_table[viewed_rows, 2]
+      )
+    )
+    
+    colnames(background_determination_table) <- c(
+      "Measured Interval",
+      "Pb-210 Activity (dpm/g)"
+    )
+    
+    print(background_determination_table)
+    
     background_table_plot <- ggplot(
       background_table,
-      aes(x = x, y = y)
+      aes(x = activity, y = depth)
     ) +
-      geom_errorbar(
+      geom_segment(
         aes(
-          xmin = x - x_uncertainty,
-          xmax = x + x_uncertainty
+          x = activity - activity_uncertainty,
+          xend = activity + activity_uncertainty,
+          y = depth,
+          yend = depth
         ),
-        width = 0.2
+        na.rm = TRUE
       ) +
-      geom_point() +
+      geom_point(na.rm = TRUE) +
       labs(
         title = "Total Pb-210 vs Mid Depth",
         x = "Total Pb-210 (dpm/g)",
@@ -765,11 +1421,11 @@ if (alpha_or_gamma==TRUE){
       ) +
       dynamic_scale(
         background_table,
-        "x"
+        "activity"
       ) +
       dynamic_scale(
         background_table,
-        "y",
+        "depth",
         axis = "y",
         reverse = TRUE
       ) +
@@ -780,38 +1436,198 @@ if (alpha_or_gamma==TRUE){
     hit_background <- read_bool("Was equilibrium depth achieved? (True or False) ")
     
     if (hit_background==TRUE){
-    first_background=as.numeric(readline(prompt = "At what index does background begin? "))
-    background_value=mean(na.omit(concentrations_table[first_background:nrow(concentrations_table),2]))
-    check_for_negs=which((concentrations_table[1:(first_background-1),2]-background_value)<0)[1]
-    check_background_length=length(concentrations_table[first_background:nrow(concentrations_table)])
-    test_length_finder=length(na.omit(concentrations_table[first_background:nrow(concentrations_table),2]))
-
-    if (is.na(check_for_negs)==FALSE){
-      accept_new_background=FALSE
-      while(accept_new_background==FALSE){
-        cat(sprintf("poor background selection detected! negative excess Pb-210 activity at index: %f\n",check_for_negs))
-        accept_new_background=read_bool("Enter True to calculate background from new index. ")
-        background_values <- na.omit(concentrations_table[check_for_negs:nrow(concentrations_table), 2])
-        background_value <- mean(background_values)
-        background_value_uncer <- sd(background_values) / sqrt(length(background_values))
-        first_background=check_for_negs
+      supported_activity_known <- TRUE
+      valid_background_index <- FALSE
+      
+      measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+      
+      while (!valid_background_index) {
+        
+        first_background <- suppressWarnings(
+          as.numeric(
+            readline(
+              prompt = "At what index does background begin? "
+            )
+          )
+        )
+        
+        if (length(first_background) == 1 &&
+            is.finite(first_background) &&
+            first_background == floor(first_background) &&
+            first_background >= 8 &&
+            first_background <= nrow(concentrations_table) &&
+            first_background %% 2 == 0) {
+          
+          valid_background_index <- TRUE
+          
+        } else {
+          
+          cat(
+            "Invalid background index. Enter an even row index between 8 and ",
+            nrow(concentrations_table),
+            ".\n",
+            sep = ""
+          )
+          
+        }
       }
-    }else{
-      background_value=mean(na.omit(concentrations_table[first_background:nrow(concentrations_table),2]))
-      background_value_uncer=sd(na.omit(concentrations_table[first_background:nrow(concentrations_table),2]))/sqrt(test_length_finder)
+    
+    # Measured intervals occupy even-numbered rows.
+    measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+    
+    activity_values <- as.numeric(concentrations_table[, 2])
+    
+    background_selection_valid <- TRUE
+    
+    repeat {
+      
+      # Identify measured intervals at or below the proposed background start.
+      background_rows <- measured_rows[
+        measured_rows >= first_background
+      ]
+      
+      background_values <- activity_values[background_rows]
+      
+      background_values <- background_values[
+        is.finite(background_values)
+      ]
+      
+      # Require at least three valid background measurements.
+      test_length_finder <- length(background_values)
+      
+      if (test_length_finder < 3) {
+        
+        cat(
+          "Background selection does not contain at least three finite measurements.\n"
+        )
+        
+        background_selection_valid <- FALSE
+        accept_background_determination <- FALSE
+        
+        break
+      }
+      
+      # Calculate the proposed background.
+      background_value <- mean(background_values)
+      
+      background_value_uncer <-
+        sd(background_values) / sqrt(test_length_finder)
+      
+      # Check measured intervals above the proposed background start.
+      shallower_rows <- measured_rows[
+        measured_rows < first_background
+      ]
+      
+      shallower_values <- activity_values[shallower_rows]
+      
+      valid_shallower <- is.finite(shallower_values)
+      
+      negative_excess_rows <- shallower_rows[
+        valid_shallower &
+          (shallower_values < background_value)
+      ]
+      
+      # No negative excess values remain.
+      if (length(negative_excess_rows) == 0) {
+        break
+      }
+      
+      # Propose moving the background start to the shallowest
+      # measured interval with negative excess activity.
+      proposed_background <- min(negative_excess_rows)
+      
+      cat(
+        sprintf(
+          paste0(
+            "Potentially poor background selection: ",
+            "negative excess Pb-210 activity at index %d.\n"
+          ),
+          proposed_background
+        )
+      )
+      
+      accept_new_background <- read_bool(
+        "Move the background start to this new index? (True or False) "
+      )
+      
+      if (!accept_new_background) {
+        
+        cat("Please select a new background index.\n")
+        
+        background_selection_valid <- FALSE
+        accept_background_determination <- FALSE
+        
+        break
+      }
+      
+      # Validate the replacement index before using it.
+      if (length(proposed_background) != 1 ||
+          !is.finite(proposed_background) ||
+          proposed_background != floor(proposed_background) ||
+          proposed_background < 2 ||
+          proposed_background > nrow(concentrations_table) ||
+          proposed_background %% 2 != 0) {
+        
+        stop(
+          "The proposed background index is invalid.",
+          call. = FALSE
+        )
+      }
+      
+      # The new index must move toward shallower sediment.
+      if (proposed_background >= first_background) {
+        
+        stop(
+          "The proposed background index did not move toward shallower sediment.",
+          call. = FALSE
+        )
+      }
+      
+      first_background <- proposed_background
     }
-    if (test_length_finder<3){
-      print("Background selection does not contain enough points! Make a new selection")
-      accept_background_determination=FALSE
-    }else{
-    print("Arithmetic Mean & Standard Error")
-    print("Background activity (dpm/g)")
-    print(background_value)
-    print("Background activity uncertainty (dpm/g)")
-    print(background_value_uncer)
-    accept_background_determination=read_bool("Accept background determination? (True or False) ")
-    }
-    }else{
+    
+    if (background_selection_valid) {
+      
+      # Recalculate all final statistics from the final index.
+      background_rows <- measured_rows[
+        measured_rows >= first_background
+      ]
+      
+      background_values <- activity_values[background_rows]
+      
+      background_values <- background_values[
+        is.finite(background_values)
+      ]
+      
+      test_length_finder <- length(background_values)
+      
+      if (test_length_finder < 3) {
+        
+        cat(
+          "Background selection does not contain enough finite measurements. Make a new selection.\n"
+        )
+        
+        accept_background_determination <- FALSE
+        
+      } else {
+        
+        background_value <- mean(background_values)
+        
+        background_value_uncer <-
+          sd(background_values) / sqrt(test_length_finder)
+        
+        cat("Arithmetic Mean & Standard Error\n")
+        cat("Background activity (dpm/g)\n")
+        print(background_value)
+        
+        cat("Background activity uncertainty (dpm/g)\n")
+        print(background_value_uncer)
+        
+        accept_background_determination <- read_bool(
+          "Accept background determination? (True or False) "
+        )
+      }
+    }    }else{
       break
     }
   }
@@ -824,12 +1640,44 @@ if (alpha_or_gamma==TRUE){
     }
   
   concentrations_table=concentrations_table[1:(first_background-1),]
-  mass_table=mass_table[1:first_background,]
+  mass_table=mass_table[1:(first_background-1),]
   }else{
     independent_background=read_bool("Do you have an independent estimate of supported Pb-210 activity? (True or False) ")
     if (independent_background==TRUE){
-    ind_bkrnd=as.numeric(readline(prompt = "Enter supported activity (dpm/g) "))
-    ind_bkrnd_uncer=as.numeric(readline(prompt = "Enter supported activity uncertainty (dpm/g) "))
+      supported_activity_known <- TRUE
+      valid_ind_bkrnd <- FALSE
+      
+      while (!valid_ind_bkrnd) {
+        
+        ind_bkrnd <- suppressWarnings(
+          as.numeric(readline(prompt = "Enter supported activity (dpm/g): "))
+        )
+        
+        ind_bkrnd_uncer <- suppressWarnings(
+          as.numeric(readline(prompt = "Enter supported activity uncertainty (dpm/g): "))
+        )
+        
+        activity_valid <- length(ind_bkrnd) == 1 &&
+          is.finite(ind_bkrnd) &&
+          ind_bkrnd > 0
+        
+        uncertainty_valid <- length(ind_bkrnd_uncer) == 1 &&
+          is.finite(ind_bkrnd_uncer) &&
+          ind_bkrnd_uncer > 0
+        
+        if (activity_valid && uncertainty_valid) {
+          
+          valid_ind_bkrnd <- TRUE
+          
+        } else {
+          
+          cat(
+            "Supported activity and its uncertainty must both be finite and strictly positive.\n"
+          )
+          
+        }
+      }
+    
     for (i in 1:nrow(concentrations_table)){
       if (i %% 2 == 0 && is.na(concentrations_table[i,2])== FALSE) {
         concentrations_table[i,4]=ind_bkrnd
@@ -846,11 +1694,78 @@ if (alpha_or_gamma==TRUE){
     }
   }
 } else {
-  print("select Gamma data")
-  # Define the path to your Excel file
-  file_path2=file.choose()
-  pb210_data <- read_excel(file_path2, col_names = TRUE, col_types = "numeric", .name_repair = "unique_quiet")
-  pb210_data=as.data.frame(pb210_data)
+  gamma_form_correct <- FALSE
+  
+  while (!gamma_form_correct) {
+    
+    print("Select Gamma data")
+    
+    file_path2 <- file.choose()
+    
+    pb210_data <- tryCatch(
+      read_excel(
+        file_path2,
+        col_names = TRUE,
+        col_types = "numeric",
+        .name_repair = "unique_quiet"
+      ),
+      error = function(e) {
+        cat(
+          "Could not read the selected gamma-data file: ",
+          conditionMessage(e),
+          "\n",
+          sep = ""
+        )
+        NULL
+      }
+    )
+    
+    if (is.null(pb210_data)) {
+      next
+    }
+    
+    pb210_data <- as.data.frame(pb210_data)
+    
+    if (ncol(pb210_data) != 4) {
+      print("Gamma data must contain exactly four columns.")
+      next
+    }
+    
+    if (nrow(pb210_data) > length_mass_data) {
+      print(
+        "Gamma data contain more measured intervals than the mass data."
+      )
+      next
+    }
+    
+    if (!valid_positive_pairs(
+      pb210_data,
+      expected_cols = 4,
+      allow_missing = TRUE,
+      minimum = 0
+    )) {
+      print(
+        paste(
+          "Each gamma-data row must contain two valid activity/uncertainty pairs",
+          "or two missing pairs."
+        )
+      )
+      next
+    }
+    
+    gamma_form_correct <- TRUE
+  }
+  
+  # Truncate only after a valid file has been accepted.
+  n_gamma <- nrow(pb210_data)
+  
+  mass_table <- mass_table[seq_len(2 * n_gamma + 1),,drop = FALSE]
+  
+  concentrations_table <- concentrations_table[
+    seq_len(2 * n_gamma),
+    ,
+    drop = FALSE
+  ]
   for (i in 1:nrow(concentrations_table)){
     if (i %% 2 == 0){
       concentrations_table[i,2]=pb210_data[(i/2),1]
@@ -859,16 +1774,90 @@ if (alpha_or_gamma==TRUE){
       concentrations_table[i,5]=pb210_data[(i/2),4]
     }
   }
+  # Gamma data include measured supported Pb-210 activity.
+  supported_activity_known <- TRUE
   self_absorb_corr=read_bool("Do you wish to correct total Pb-210 Activity for self absorption? (True or False) ")
   if (self_absorb_corr==TRUE){
-    print("select attenuation coefficient data")
-    self_ab_file_path <- file.choose()
+    attenuation_form_correct <- FALSE
     
-    attenuation_data <- read_excel(
-      self_ab_file_path,
-      col_names = TRUE,
-      .name_repair = "unique_quiet"
+    n_attenuation_required <- length(
+      seq(2, nrow(concentrations_table), by = 2)
     )
+    
+    while (!attenuation_form_correct) {
+      
+      print("Select attenuation coefficient data")
+      
+      self_ab_file_path <- file.choose()
+      
+      attenuation_data <- tryCatch(
+        read_excel(
+          self_ab_file_path,
+          col_names = TRUE,
+          col_types = "numeric",
+          .name_repair = "unique_quiet"
+        ),
+        error = function(e) {
+          cat(
+            "Could not read the selected attenuation file: ",
+            conditionMessage(e),
+            "\n",
+            sep = ""
+          )
+          NULL
+        }
+      )
+      
+      if (is.null(attenuation_data)) {
+        next
+      }
+      
+      attenuation_data <- as.data.frame(attenuation_data)
+      
+      if (ncol(attenuation_data) != 2) {
+        print(
+          "Attenuation data must contain exactly two columns."
+        )
+        next
+      }
+      
+      if (nrow(attenuation_data) != n_attenuation_required) {
+        print(
+          paste(
+            "Attenuation data must contain exactly",
+            n_attenuation_required,
+            "rows, one for each measured interval."
+          )
+        )
+        next
+      }
+      
+      attenuation_matrix <- as.matrix(attenuation_data)
+      
+      attenuation_coefficient <- attenuation_matrix[, 1]
+      attenuation_uncertainty <- attenuation_matrix[, 2]
+      
+      valid_attenuation <- (
+        is.finite(attenuation_coefficient) &
+          attenuation_coefficient > 0 &
+          attenuation_coefficient <= 1 &
+          is.finite(attenuation_uncertainty) &
+          attenuation_uncertainty > 0 &
+          attenuation_uncertainty < 1
+      )
+      
+      if (!all(valid_attenuation)) {
+        print(
+          paste(
+            "Attenuation coefficients must be finite and in (0, 1].",
+            "Their uncertainties must be finite and in [0, 1]."
+          )
+        )
+        next
+      }
+      
+      attenuation_form_correct <- TRUE
+    }
     correction_summary <- as.data.frame(matrix(NA, nrow = nrow(attenuation_data) * 2, ncol = ncol(attenuation_data)))
     
     colnames(correction_summary) <- c("Attenuation Coefficient", "Attenuation Coefficient Uncertainty")
@@ -904,16 +1893,27 @@ for (i in seq(2, nrow(concentrations_table), by = 2)) {
 }
 
 concentrations_table[,6]=concentrations_table[,2]-concentrations_table[,4]
-negative_index=which(concentrations_table[,6]<0)
+negative_index <- which(
+  concentrations_table[, 6] < 0
+)
+
 if (length(negative_index) > 0) {
-  concentrations_table=concentrations_table[1:(negative_index[1]-1),]
-  mass_table=mass_table[1:negative_index[1],]
-  original_section_Ci = original_section_Ci[1:nrow(concentrations_table)]
-}
-if (is.na(concentrations_table[nrow(concentrations_table),1])==TRUE){
-  concentrations_table=concentrations_table[1:(nrow(concentrations_table)-1),]
-  original_section_Ci = original_section_Ci[1:nrow(concentrations_table)]
-}
+  
+  last_retained_row <- negative_index[1] - 1
+  
+  # At least one measured interval (row 2) must remain.
+  if (last_retained_row < 2) {
+    stop(
+      paste(
+        "The first measured interval has negative excess Pb-210 activity.",
+        "No measured intervals remain for modeling."
+      ),
+      call. = FALSE
+    )
+  }
+  
+  concentrations_table <- concentrations_table[seq_len(last_retained_row),]
+  mass_table <- mass_table[seq_len(last_retained_row),,drop = FALSE]
 
 # excess pb-210 uncertainty
 for (i in 1:nrow(concentrations_table)){
@@ -921,124 +1921,444 @@ for (i in 1:nrow(concentrations_table)){
     concentrations_table[i,7]=sqrt(sum(concentrations_table[i,3]^2, concentrations_table[i,5]^2))
   }
 }
-
-
-perform_decay_corr=read_bool("Do you want to decay correct excess Pb-210 activity? (True or False) ")
-if (perform_decay_corr==TRUE){
-# ==========================================
-# EXCESS Pb-210 DECAY CORRECTION
-# ==========================================
-
-# Read measurement dates from Excel
-
-print("Select Excel file containing measurement dates")
-
-date_file_path <- file.choose()
-
-date_data <- read_excel(
-  date_file_path,
-  col_names = TRUE,
-  .name_repair = "unique_quiet"
-)
-
-measurement_dates_raw <- date_data[[1]]
-measurement_dates_raw=measurement_dates_raw[1:(nrow(concentrations_table)/2)]
-
-# Convert Excel dates into R Date format
-
-if (inherits(measurement_dates_raw, "Date")) {
+}else{
+  print("Select excess Pb-210 activity")
+  filepath_excess <- file.choose()
   
-  measurement_dates <- measurement_dates_raw
-  
-} else if (inherits(measurement_dates_raw, "POSIXt")) {
-  
-  measurement_dates <- as.Date(measurement_dates_raw)
-  
-} else if (is.numeric(measurement_dates_raw)) {
-  
-  measurement_dates <- as.Date(
-    measurement_dates_raw,
-    origin = "1899-12-30"
+  pb210_data <- tryCatch(
+    read_excel(
+      filepath_excess,
+      col_names = TRUE,
+      col_types = "numeric",
+      .name_repair = "unique_quiet"
+    ),
+    error = function(e) {
+      cat(
+        "Could not read the selected excess-activity-data file: ",
+        conditionMessage(e),
+        "\n",
+        sep = ""
+      )
+      NULL
+    }
   )
   
-} else {
+  if (is.null(pb210_data)) {
+    next
+  }
   
-  measurement_dates <- as.Date(
-    trimws(as.character(measurement_dates_raw)),
-    format = "%m/%d/%Y"
+  pb210_data <- as.data.frame(pb210_data)
+  
+  if (ncol(pb210_data) != 2) {
+    print("Excess activity data must contain exactly two columns.")
+    next
+  }
+  
+  if (nrow(pb210_data) > length_mass_data) {
+    print(
+      "Excess activity data contain more measured intervals than the mass data."
+    )
+    next
+  }
+  
+  if (!valid_positive_pairs(
+    pb210_data,
+    expected_cols = 2,
+    allow_missing = TRUE,
+    minimum = 0
+  )) {
+    print(
+      paste(
+        "Each Excess activity-data row must contain either two finite positive values",
+        "or two missing values."
+      )
+    )
+    next
+  }
+  
+  Excess_activity_form_correct <- TRUE
+  
+  # Preserve which section Ci values were originally measured.
+  # These are the only section values that should receive ln(Ci).
+  original_section_Ci <- !is.na(concentrations_table[, "Excess Pb-210 dpm/g"])
+  
+  original_section_Ci_evens=rep(NA,10)
+  for (i in 1:10){
+    original_section_Ci_evens[i]=original_section_Ci[i*2]
+  }
+  # Section ln(Ci) and u(ln(Ci)) must remain NA when
+  # the section Ci was not originally measured.
+  for (i in seq(2, nrow(concentrations_table), by = 2)) {
+    if (!original_section_Ci[i]) {
+      concentrations_table[i, "ln(Ci)"] <- NA_real_
+      concentrations_table[i, "u(ln(Ci))"] <- NA_real_
+    }
+  }
+  }
+
+# Truncate only after a valid file has been accepted.
+n_Excess_activity <- nrow(pb210_data)
+
+mass_table <- mass_table[seq_len(2 * n_Excess_activity + 1),,drop = FALSE]
+
+concentrations_table <- concentrations_table[seq_len(2 * n_Excess_activity),,drop = FALSE]
+
+for (i in 1:nrow(concentrations_table)){
+  if (i %% 2 == 0){
+    concentrations_table[i,6]=pb210_data[(i/2),1]
+    concentrations_table[i,7]=pb210_data[(i/2),2]
+  }
+}
+}
+
+perform_decay_corr <- read_bool("Do you want to decay correct excess Pb-210 activity? (True or False) ")
+
+if (perform_decay_corr == TRUE) {
+  
+  # ==========================================
+  # EXCESS Pb-210 DECAY CORRECTION
+  # ==========================================
+  
+  # Identify rows corresponding to measured intervals.
+  measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+  n_measured_intervals <- length(measured_rows)
+  
+  date_form_correct <- FALSE
+  
+  while (!date_form_correct) {
+    
+    print("Select Excel file containing measurement dates")
+    
+    date_file_path <- file.choose()
+    
+    date_data <- tryCatch(
+      read_excel(
+        date_file_path,
+        col_names = TRUE,
+        .name_repair = "unique_quiet"
+      ),
+      error = function(e) {
+        cat(
+          "Unable to read the selected date file: ",
+          conditionMessage(e),
+          "\n",
+          sep = ""
+        )
+        NULL
+      }
+    )
+    
+    if (is.null(date_data)) {
+      next
+    }
+    
+    # Check that the file contains exactly one date column.
+    if (ncol(date_data) != 1) {
+      
+      cat(
+        "Incorrect number of columns. Expected one measurement-date column.\n"
+      )
+      
+      next
+    }
+    
+    # Require at least one date for every measured interval.
+    if (nrow(date_data) < n_measured_intervals) {
+      
+      cat(
+        "Insufficient measurement dates. Expected at least ",
+        n_measured_intervals,
+        " dates, but found ",
+        nrow(date_data),
+        ".\n",
+        sep = ""
+      )
+      
+      next
+    }
+    
+    # Discard extra dates from the end of the file.
+    # These may correspond to background samples removed upstream.
+    if (nrow(date_data) > n_measured_intervals) {
+      
+      date_data <- date_data[
+        seq_len(n_measured_intervals),
+        ,
+        drop = FALSE
+      ]
+      
+    }
+    
+    measurement_dates_raw <- date_data[[1]]
+    
+    # ------------------------------------------
+    # Convert Excel dates into R Date format.
+    # ------------------------------------------
+    
+    measurement_dates <- tryCatch({
+      
+      if (inherits(measurement_dates_raw, "Date")) {
+        
+        measurement_dates_raw
+        
+      } else if (inherits(measurement_dates_raw, "POSIXt")) {
+        
+        as.Date(measurement_dates_raw)
+        
+      } else if (is.numeric(measurement_dates_raw)) {
+        
+        as.Date(
+          measurement_dates_raw,
+          origin = "1899-12-30"
+        )
+        
+      } else {
+        
+        date_strings <- trimws(
+          as.character(measurement_dates_raw)
+        )
+        
+        parsed_dates <- as.Date(
+          rep(NA_character_, length(date_strings))
+        )
+        
+        date_formats <- c(
+          "%m/%d/%Y",
+          "%Y-%m-%d",
+          "%m-%d-%Y",
+          "%Y/%m/%d",
+          "%m/%d/%y",
+          "%d-%b-%Y",
+          "%d-%B-%Y"
+        )
+        
+        for (date_format in date_formats) {
+          
+          missing_dates <- is.na(parsed_dates)
+          
+          if (!any(missing_dates)) {
+            break
+          }
+          
+          parsed_dates[missing_dates] <- suppressWarnings(
+            as.Date(
+              date_strings[missing_dates],
+              format = date_format
+            )
+          )
+          
+        }
+        
+        parsed_dates
+      }
+      
+    }, error = function(e) {
+      NULL
+    })
+    
+    # Check that date conversion produced the expected number of rows.
+    if (is.null(measurement_dates) ||
+        length(measurement_dates) != n_measured_intervals) {
+      
+      cat(
+        "Unable to interpret the measurement dates. ",
+        "Please check the date file.\n",
+        sep = ""
+      )
+      
+      next
+    }
+    
+    # ------------------------------------------
+    # Check date alignment with activity data.
+    # ------------------------------------------
+    
+    original_excess <- concentrations_table[
+      measured_rows, 6
+    ]
+    
+    original_excess_uncertainty <- concentrations_table[
+      measured_rows, 7
+    ]
+    
+    # A date is mandatory wherever excess activity is present.
+    # Missing dates are permitted where excess activity is missing.
+    missing_required_dates <- !is.na(original_excess) &
+      is.na(measurement_dates)
+    
+    if (any(missing_required_dates)) {
+      
+      cat(
+        "One or more intervals contain excess activity but have no ",
+        "corresponding measurement date.\n",
+        "Please correct the date file or check the alignment of missing samples.\n",
+        sep = ""
+      )
+      
+      next
+    }
+    
+    # ------------------------------------------
+    # Calculate decimal years and elapsed time.
+    # ------------------------------------------
+    
+    measurement_numeric_year <- rep(
+      NA_real_,
+      n_measured_intervals
+    )
+    
+    valid_date_rows <- which(!is.na(measurement_dates))
+    
+    if (length(valid_date_rows) > 0) {
+      
+      measurement_numeric_year[valid_date_rows] <- tryCatch(
+        decimal_year(measurement_dates[valid_date_rows]),
+        error = function(e) {
+          rep(NA_real_, length(valid_date_rows))
+        }
+      )
+      
+    }
+    
+    if (any(!is.finite(
+      measurement_numeric_year[valid_date_rows]
+    ))) {
+      
+      cat(
+        "One or more measurement dates produced invalid decimal years.\n"
+      )
+      
+      next
+    }
+    
+    # Initialize elapsed time as NA to preserve missing-date positions.
+    elapsed_time <- rep(
+      NA_real_,
+      n_measured_intervals
+    )
+    
+    if (length(valid_date_rows) > 0) {
+      
+      elapsed_days <- as.numeric(
+        measurement_dates[valid_date_rows] - collection_date
+      )
+      
+      elapsed_time[valid_date_rows] <- elapsed_days / days_per_year
+      
+    }
+    
+    if (any(!is.finite(elapsed_time[valid_date_rows]))) {
+      
+      cat(
+        "One or more measurement dates produced invalid elapsed times.\n"
+      )
+      
+      next
+    }
+    
+    # All available measurement dates must be on or after collection.
+    if (any(elapsed_time[valid_date_rows] < 0)) {
+      
+      cat(
+        "A measurement date occurs before the collection date.\n",
+        "Collection date: ",
+        as.character(collection_date),
+        "\n",
+        "Earliest measurement date: ",
+        as.character(min(measurement_dates[valid_date_rows])),
+        "\n",
+        sep = ""
+      )
+      
+      next
+    }
+    
+    # All checks passed.
+    date_form_correct <- TRUE
+    
+  }
+  
+  # ==========================================
+  # DECAY CORRECTION
+  # Run only after a valid date file is accepted.
+  # ==========================================
+  
+  # Preserve the original activity and uncertainty.
+  original_excess <- concentrations_table[
+    measured_rows, 6
+  ]
+  
+  original_excess_uncertainty <- concentrations_table[
+    measured_rows, 7
+  ]
+  
+  # Calculate decay factors.
+  # Missing dates retain NA decay factors.
+  decay_factor <- rep(
+    NA_real_,
+    n_measured_intervals
   )
-}
-
-if (anyNA(measurement_dates)) {
-  stop("One or more measurement dates could not be interpreted.")
-}
-
-# Convert dates to decimal years
-
-measurement_numeric_year <- decimal_year(measurement_dates)
-
-# Check number of dates against number of measured sections
-
-measured_rows <- seq(2, nrow(concentrations_table), by = 2)
-
-if (length(measurement_numeric_year) != length(measured_rows)) {
-  stop("Number of dates does not match number of sample intervals.")
-}
-
-# Calculate elapsed time
-
-elapsed_days = as.numeric(measurement_dates - collection_date)
-
-elapsed_time = elapsed_days / days_per_year
-
-if (any(elapsed_time < 0)) {
-  stop("A measurement date occurs before the reference date.")
-}
-
-# Calculate decay correction factor
-
-decay_factor <- exp(decay_const * elapsed_time)
-
-# Preserve original excess activity and uncertainty
-
-original_excess <- concentrations_table[measured_rows, 6]
-original_excess_uncertainty <- concentrations_table[measured_rows, 7]
-
-# Correct excess Pb-210 activity
-
-concentrations_table[measured_rows, 6] <-
-  original_excess * decay_factor
-
-# Propagate uncertainty, including half-life uncertainty
-
-decay_const_uncer <- decay_const *
-  half_life_uncer / half_life
-
-concentrations_table[measured_rows, 7] <- sqrt(
-  (decay_factor * original_excess_uncertainty)^2 +
-    (concentrations_table[measured_rows, 6] *
-       elapsed_time * decay_const_uncer)^2
-)
-
-# Save date correction information
-
-decay_summary <- data.frame(
-  Measurement_Date = measurement_dates,
-  Measurement_Year = measurement_numeric_year,
-  Reference_Year = numeric_date,
-  Elapsed_Time_Years = elapsed_time,
-  Decay_Factor = decay_factor,
-  Original_Excess = original_excess,
-  Original_Uncertainty = original_excess_uncertainty,
-  Corrected_Excess = concentrations_table[measured_rows, 6],
-  Corrected_Uncertainty = concentrations_table[measured_rows, 7]
-)
+  
+  valid_date_rows <- which(!is.na(measurement_dates))
+  
+  decay_factor[valid_date_rows] <- exp(
+    decay_const * elapsed_time[valid_date_rows]
+  )
+  
+  # Correct excess Pb-210 activity.
+  corrected_excess <- original_excess * decay_factor
+  
+  concentrations_table[measured_rows, 6] <-
+    corrected_excess
+  
+  # Propagate uncertainty, including half-life uncertainty.
+  decay_const_uncer <- decay_const *
+    half_life_uncer / half_life
+  
+  corrected_uncertainty <- sqrt(
+    (decay_factor * original_excess_uncertainty)^2 +
+      (corrected_excess * elapsed_time * decay_const_uncer)^2
+  )
+  
+  concentrations_table[measured_rows, 7] <-
+    corrected_uncertainty
+  
+  # ==========================================
+  # SAVE DECAY CORRECTION INFORMATION
+  # ==========================================
+  
+  decay_summary <- data.frame(
+    Measurement_Date = measurement_dates,
+    Measurement_Year = measurement_numeric_year,
+    Reference_Year = numeric_date,
+    Elapsed_Time_Years = elapsed_time,
+    Decay_Factor = decay_factor,
+    Original_Excess = original_excess,
+    Original_Uncertainty = original_excess_uncertainty,
+    Corrected_Excess = corrected_excess,
+    Corrected_Uncertainty = corrected_uncertainty
+  )
+  
 }
 
 
 
 if (is.na(concentrations_table[2,6])){
 # Construct the first 10 interval records
+  measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+  
+  if (length(measured_rows) < 10) {
+    stop(
+      paste0(
+        "At least 10 measured sediment intervals are required ",
+        "for the current surface-activity and C0CA model-selection design. ",
+        "Only ",
+        length(measured_rows),
+        " measured intervals are available."
+      ),
+      call. = FALSE
+    )
+  }
 C1_table <- data.frame(
   zi = mass_table[seq(2, 20, by = 2), 2],
   mi = concentrations_table[seq(2, 20, by = 2), 12],
@@ -1136,30 +2456,78 @@ C1_table$Ci[valid_activity] <- activity[valid_activity]
 
 print(C1_table)
 print(model_summaries_surf_tot_activity[,-(2:3)])
-selection_complete=FALSE
-while (selection_complete==FALSE){
-  best_model_index=readline(prompt = "Select model (1-8) ")
+# Ensure at least one candidate model was successfully fitted.
+if (!any(model_summaries_surf_tot_activity$Status == "Fitted")) {
+  stop(
+    "No valid surface-activity models could be fitted.",
+    call. = FALSE
+  )
+}
+
+selection_complete <- FALSE
+
+while (!selection_complete) {
   
-  # Step 3: Retrieve the corresponding model
+  model_choice <- suppressWarnings(
+    as.integer(
+      readline(prompt = "Select model (1-8) ")
+    )
+  )
+  
+  # Validate the entered selection.
+  if (length(model_choice) != 1 ||
+      is.na(model_choice) ||
+      model_choice < 1 ||
+      model_choice > nrow(model_summaries_surf_tot_activity)) {
+    
+    cat("Invalid model selection. Enter an integer from 1 to 8.\n")
+    next
+  }
+  
+  # Validate the selected candidate's fitting status.
+  if (model_summaries_surf_tot_activity$Status[model_choice] != "Fitted") {
+    
+    cat("The selected model was not successfully fitted. Choose another model.\n")
+    next
+  }
+  
+  # Model lists are keyed by extent - 2.
+  best_model_index <- as.character(model_choice)
+  
   best_model <- C1_model_list[[best_model_index]]
-  m1 <- C1_table[1,2]
+  
+  if (is.null(best_model)) {
+    cat("The selected model is unavailable. Choose another model.\n")
+    next
+  }
+  
+  m1 <- C1_table[1, 2]
   
   beta <- coef(best_model)
   V <- vcov(best_model)
   
   log_C1 <- beta[1] + beta[2] * m1
+  
   log_C1_uncer <- sqrt(
-    V[1,1] +
-      m1^2 * V[2,2] +
-      2 * m1 * V[1,2]
+    V[1, 1] +
+      m1^2 * V[2, 2] +
+      2 * m1 * V[1, 2]
   )
   
   C1 <- exp(log_C1)
+  
   C1_uncer <- C1 * log_C1_uncer
-  print("Surface Activity (dpm/g)")
+  
+  cat("Surface Activity (dpm/g)\n")
   print(unname(C1))
-  selection_complete=read_bool("Accept model selection? (True or False) ")
-}  
+  
+  cat("Surface Activity Uncertainty (dpm/g)\n")
+  print(unname(C1_uncer))
+  
+  selection_complete <- read_bool(
+    "Accept model selection? (True or False) "
+  )
+}
 }
 
 # Now interpolate any missing Total Pb-210 section values
@@ -1248,11 +2616,51 @@ for (i in seq(2, nrow(concentrations_table), by = 2)){
 #C0CA calculations
 did_measure_C0=read_bool("Do you have a measured surface layer Pb-210 activity C(0)? (True or False) ")
 if (did_measure_C0==TRUE){
-  measured_C0=as.numeric(readline(prompt = "Enter measured C(0) dpm/g "))
-  measured_C0_uncer=as.numeric(readline(prompt = "Enter measured C(0) uncertainty dpm/g "))
-}else{
-  C0CA_table=array(data=NA, dim=c(10,3), dimnames=list(NULL, c("zi","mi","ln(Ci)")))
+  measured_C0_valid <- FALSE
+  while (!measured_C0_valid) {
+    measured_C0 <- suppressWarnings(
+      as.numeric(readline(prompt = "Enter measured C(0) dpm/g: "))
+    )
+    
+    if (length(measured_C0) == 1 &&
+        is.finite(measured_C0) &&
+        measured_C0 > 0) {
+      measured_C0_valid <- TRUE
+    } else {
+      print("C(0) must be a finite numeric value greater than zero!")
+    }
+  }
   
+  measured_C0_uncer_valid <- FALSE
+  while (!measured_C0_uncer_valid) {
+    measured_C0_uncer <- suppressWarnings(
+      as.numeric(readline(prompt = "Enter measured C(0) uncertainty dpm/g: "))
+    )
+    
+    if (length(measured_C0_uncer) == 1 &&
+        is.finite(measured_C0_uncer) &&
+        measured_C0_uncer > 0) {
+      measured_C0_uncer_valid <- TRUE
+    } else {
+      print("C(0) uncertainty must be a finite numeric value greater than zero!")
+    }
+  }
+  }else{
+  C0CA_table=array(data=NA, dim=c(10,3), dimnames=list(NULL, c("zi","mi","ln(Ci)")))
+  measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+  
+  if (length(measured_rows) < 10) {
+    stop(
+      paste0(
+        "At least 10 measured sediment intervals are required ",
+        "for the current surface-activity and C0CA model-selection design. ",
+        "Only ",
+        length(measured_rows),
+        " measured intervals are available."
+      ),
+      call. = FALSE
+    )
+  }
   # Construct the first 10 interval records
   C0CA_table <- data.frame(
     zi = mass_table[seq(2, 20, by = 2), 2],
@@ -1358,21 +2766,63 @@ if (did_measure_C0==TRUE){
   }
   print(C0CA_table)
   print(model_summaries_C0CA_activity[,-(2:3)])
-  selection_complete=FALSE
-  while (selection_complete==FALSE){
-    best_model_index=readline(prompt = "Select model (1-8) ")
+  if (!any(model_summaries_C0CA_activity$Status == "Fitted")) {
+    stop(
+      "No valid C0CA models could be fitted.",
+      call. = FALSE
+    )
+  }
+  
+  selection_complete <- FALSE
+  
+  while (!selection_complete) {
     
-    # Step 3: Retrieve the corresponding model
+    model_choice <- suppressWarnings(
+      as.integer(
+        readline(prompt = "Select model (1-8) ")
+      )
+    )
+    
+    if (length(model_choice) != 1 ||
+        is.na(model_choice) ||
+        model_choice < 1 ||
+        model_choice > nrow(model_summaries_C0CA_activity)) {
+      
+      cat("Invalid model selection. Enter an integer from 1 to 8.\n")
+      next
+    }
+    
+    if (model_summaries_C0CA_activity$Status[model_choice] != "Fitted") {
+      
+      cat("The selected model was not successfully fitted. Choose another model.\n")
+      next
+    }
+    
+    best_model_index <- as.character(model_choice)
+    
     best_model <- C0CA_model_list[[best_model_index]]
     
-    C0CA <- exp(best_model$coefficients[1])
-    C0CA_uncer <- C0CA*summary(best_model)$coefficients[1, 2]
-    print("Surface Activity (dpm/g)")
-    print(unname(C0CA))
-    selection_complete=read_bool("Accept model selection? (True or False) ")
-  }  
+    if (is.null(best_model)) {
+      cat("The selected model is unavailable. Choose another model.\n")
+      next
+    }
+    
+    C0CA <- exp(unname(coef(best_model)[1]))
+    
+    C0CA_uncer <-
+      C0CA * summary(best_model)$coefficients[1, "Std. Error"]
+    
+    cat("Surface Activity (dpm/g)\n")
+    print(C0CA)
+    
+    cat("Surface Activity Uncertainty (dpm/g)\n")
+    print(C0CA_uncer)
+    
+    selection_complete <- read_bool(
+      "Accept model selection? (True or False) "
+    )
+  }
 }
-
 # inventory, inventory uncertainty, mass depth, ln(Ci), u(ln(Ci)) calculations
 
 for (i in seq(2, nrow(concentrations_table), by = 2)) {
@@ -1460,12 +2910,15 @@ for (i in 1:nrow(concentrations_table)){
     }
   }
 }
-for (i in 1:nrow(concentrations_table)){
-  if (original_section_Ci[i]==FALSE){
-    concentrations_table[i,13]=NA
-    concentrations_table[i,14]=NA
+  for (i in seq_len(nrow(concentrations_table))) {
+    
+    if (is.na(original_section_Ci[i]) ||
+        !original_section_Ci[i]) {
+      
+      concentrations_table[i, 13] <- NA_real_
+      concentrations_table[i, 14] <- NA_real_
+    }
   }
-}
 #save off copies of background-corrected mass and concentration data, accompanying plots
 # find your destination folder
 print("select destination folder")
@@ -1511,24 +2964,44 @@ write_xlsx(model_summaries_C0CA_activity, path = "Background corrected mass and 
 }
   #missing surface save
 
-if (exists("C1_model_list")){
-  write_xlsx(model_summaries_surf_tot_activity, path = "Background corrected mass and concentration data/surf_ex_activity_model_summaries.xlsx")
+if (!is.null(C1_model_list) &&
+    !is.null(model_summaries_surf_tot_activity)) {
+  write_xlsx(
+    model_summaries_surf_tot_activity,
+    path = "Background corrected mass and concentration data/surf_ex_activity_model_summaries.xlsx"
+  )
 }
 
-if (exists("decay_summary")){
-  write_xlsx(decay_summary, path = "Background corrected mass and concentration data/decay_correction_summary.xlsx")
+if (!is.null(decay_summary)) {
+  write_xlsx(
+    decay_summary,
+    path = "Background corrected mass and concentration data/decay_correction_summary.xlsx"
+  )
 }
-
 # make plots
-mass_depth_table=data.frame(na.omit(mass_table[,10]), na.omit(mass_table[,11]))
-colnames(mass_depth_table) <- c("Mass Depth mi (g/cm^2)", "Mass Depth Uncertainty u(mi) (g/cm^2)")
 #dbd
 pdf(file.path(folder_name, "dry_bulk_plot.pdf"), width = 8, height = 6)
-dbd_plotting_table=array(data=NA, dim=c(nrow(mass_table)/2,3), dimnames=list(NULL, c("x","y","y_uncertainty")))
-dbd_plotting_table[,1]=na.omit(mass_table[,2])
-dbd_plotting_table[,2]=na.omit(mass_table[,4])
-dbd_plotting_table[,3]=na.omit(mass_table[,5])
-dbd_plotting_table=as.data.frame(dbd_plotting_table)
+measured_rows <- seq(2, nrow(mass_table), by = 2)
+n_measured_intervals <- length(measured_rows)
+dbd_plotting_table <- data.frame(
+  x = as.numeric(mass_table[measured_rows, 2]),
+  y = as.numeric(mass_table[measured_rows, 4]),
+  y_uncertainty = as.numeric(mass_table[measured_rows, 5])
+)
+
+valid_dbd_plot <- is.finite(dbd_plotting_table$x) &
+  is.finite(dbd_plotting_table$y)
+
+dbd_plotting_table <- dbd_plotting_table[
+  valid_dbd_plot,
+  ,
+  drop = FALSE
+]
+
+dbd_plotting_table$y_uncertainty[
+  !is.finite(dbd_plotting_table$y_uncertainty) |
+    dbd_plotting_table$y_uncertainty < 0
+] <- NA_real_
 # Generate breaks dynamically
 
 dbd_plotting_table <- as.data.frame(dbd_plotting_table)
@@ -1561,25 +3034,42 @@ dbd_plot <- ggplot(dbd_plotting_table, aes(x = x, y = y)) +
 
 print(dbd_plot)
 dev.off()
-print(dbd_plot)
+
 # excess pb-210
 pdf(file.path(folder_name, "excess_pb210.pdf"), width = 8, height = 6)
-epb210_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
-epb210_plotting_table[,1]=na.omit(concentrations_table[,6])
-epb210_plotting_table[,2]=na.omit(concentrations_table[,1])
-epb210_plotting_table[,3]=na.omit(concentrations_table[,7])
-epb210_plotting_table=as.data.frame(epb210_plotting_table)
+measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+
+epb210_plotting_table <- data.frame(
+  x = as.numeric(concentrations_table[measured_rows, 6]),
+  y = as.numeric(concentrations_table[measured_rows, 1]),
+  x_uncertainty = as.numeric(concentrations_table[measured_rows, 7])
+)
+
+valid_epb210_plot <- is.finite(epb210_plotting_table$x) &
+  is.finite(epb210_plotting_table$y)
+
+epb210_plotting_table <- epb210_plotting_table[
+  valid_epb210_plot,
+  ,
+  drop = FALSE
+]
+
+epb210_plotting_table$x_uncertainty[
+  !is.finite(epb210_plotting_table$x_uncertainty) |
+    epb210_plotting_table$x_uncertainty < 0
+] <- NA_real_
 epb210_plot <- ggplot(
   epb210_plotting_table,
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Excess Pb-210 vs Depth",
@@ -1602,7 +3092,7 @@ print(epb210_plot)
 dev.off()
 # supported pb-210
 pdf(file.path(folder_name, "supported_pb210.pdf"), width = 8, height = 6)
-spb210_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
+spb210_plotting_table=array(data=NA, dim = c(n_measured_intervals, 3), dimnames=list(NULL, c("x","y","x_uncertainty")))
 spb210_plotting_table[,1]=concentrations_table[seq(2, nrow(concentrations_table), by=2),4]
 spb210_plotting_table[,2]=concentrations_table[seq(2, nrow(concentrations_table), by=2),1]
 spb210_plotting_table[,3]=concentrations_table[seq(2, nrow(concentrations_table), by=2),5]
@@ -1612,12 +3102,13 @@ spb210_plot <- ggplot(
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Supported Pb-210 vs Depth",
@@ -1640,7 +3131,7 @@ print(spb210_plot)
 dev.off()
 # total pb-210
 pdf(file.path(folder_name, "total_pb210.pdf"), width = 8, height = 6)
-tpb210_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
+tpb210_plotting_table=array(data=NA, dim = c(n_measured_intervals, 3), dimnames=list(NULL, c("x","y","x_uncertainty")))
 tpb210_plotting_table[,1]=concentrations_table[seq(2, nrow(concentrations_table), by=2),2]
 tpb210_plotting_table[,2]=concentrations_table[seq(2, nrow(concentrations_table), by=2),1]
 tpb210_plotting_table[,3]=concentrations_table[seq(2, nrow(concentrations_table), by=2),3]
@@ -1650,12 +3141,13 @@ tpb210_plot <- ggplot(
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Total Pb-210 vs Depth",
@@ -1678,7 +3170,7 @@ print(tpb210_plot)
 dev.off()
 # total log scale pb-210
 pdf(file.path(folder_name, "excess_log_pb210.pdf"), width = 8, height = 6)
-tlogpb210_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
+tlogpb210_plotting_table=array(data=NA, dim = c(n_measured_intervals, 3), dimnames=list(NULL, c("x","y","x_uncertainty")))
 tlogpb210_plotting_table[,1]=concentrations_table[seq(2, nrow(concentrations_table), by=2),13]
 tlogpb210_plotting_table[,2]=concentrations_table[seq(2, nrow(concentrations_table), by=2),1]
 tlogpb210_plotting_table[,3]=concentrations_table[seq(2, nrow(concentrations_table), by=2),14]
@@ -1688,12 +3180,13 @@ tlogpb210_plot <- ggplot(
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Excess Log-scale Pb-210 vs Depth",
@@ -1718,22 +3211,39 @@ dev.off()
 # mass depth version of above plots
 # excess pb-210 mass depth
 pdf(file.path(folder_name, "excess_pb210_md.pdf"), width = 8, height = 6)
-epb210_md_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
-epb210_md_plotting_table[,1]=na.omit(concentrations_table[,6])
-epb210_md_plotting_table[,2]=na.omit(concentrations_table[,12])
-epb210_md_plotting_table[,3]=na.omit(concentrations_table[,7])
-epb210_md_plotting_table=as.data.frame(epb210_md_plotting_table)
+measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+
+epb210_md_plotting_table <- data.frame(
+  x = as.numeric(concentrations_table[measured_rows, 6]),
+  y = as.numeric(concentrations_table[measured_rows, 12]),
+  x_uncertainty = as.numeric(concentrations_table[measured_rows, 7])
+)
+
+valid_epb210_md <- is.finite(epb210_md_plotting_table$x) &
+  is.finite(epb210_md_plotting_table$y)
+
+epb210_md_plotting_table <- epb210_md_plotting_table[
+  valid_epb210_md,
+  ,
+  drop = FALSE
+]
+
+epb210_md_plotting_table$x_uncertainty[
+  !is.finite(epb210_md_plotting_table$x_uncertainty) |
+    epb210_md_plotting_table$x_uncertainty < 0
+] <- NA_real_
 epb210_md_plot <- ggplot(
   epb210_md_plotting_table,
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Excess Pb-210 vs Cumulative Mass Depth",
@@ -1756,7 +3266,7 @@ print(epb210_md_plot)
 dev.off()
 # supported pb-210 mass depth
 pdf(file.path(folder_name, "supported_pb210_md.pdf"), width = 8, height = 6)
-spb210_md_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
+spb210_md_plotting_table=array(data=NA, dim = c(n_measured_intervals, 3), dimnames=list(NULL, c("x","y","x_uncertainty")))
 spb210_md_plotting_table[,1]=concentrations_table[seq(2, nrow(concentrations_table), by=2),4]
 spb210_md_plotting_table[,2]=concentrations_table[seq(2, nrow(concentrations_table), by=2),12]
 spb210_md_plotting_table[,3]=concentrations_table[seq(2, nrow(concentrations_table), by=2),5]
@@ -1766,12 +3276,13 @@ spb210_md_plot <- ggplot(
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Supported Pb-210 vs Cumulative Mass Depth",
@@ -1794,7 +3305,7 @@ print(spb210_md_plot)
 dev.off()
 # total pb-210 mass depth 
 pdf(file.path(folder_name, "total_pb210_md.pdf"), width = 8, height = 6)
-tpb210_md_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
+tpb210_md_plotting_table=array(data=NA, dim = c(n_measured_intervals, 3), dimnames=list(NULL, c("x","y","x_uncertainty")))
 tpb210_md_plotting_table[,1]=concentrations_table[seq(2, nrow(concentrations_table), by=2),2]
 tpb210_md_plotting_table[,2]=concentrations_table[seq(2, nrow(concentrations_table), by=2),12]
 tpb210_md_plotting_table[,3]=concentrations_table[seq(2, nrow(concentrations_table), by=2),3]
@@ -1804,12 +3315,13 @@ tpb210_md_plot <- ggplot(
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   labs(
     title = "Total Pb-210 vs Cumulative Mass Depth",
@@ -1832,22 +3344,47 @@ print(tpb210_md_plot)
 dev.off()
 # Excess log scale pb-210 mass depth
 pdf(file.path(folder_name, "excess_log_pb210_md.pdf"), width = 8, height = 6)
-tlogpb210_md_plotting_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y","x_uncertainty")))
-tlogpb210_md_plotting_table[,1]=log(na.omit(concentrations_table[,6]))
-tlogpb210_md_plotting_table[,2]=na.omit(concentrations_table[,12])
-tlogpb210_md_plotting_table[,3]=na.omit(concentrations_table[,7]/concentrations_table[,6])
-tlogpb210_md_plotting_table=as.data.frame(tlogpb210_md_plotting_table)
+measured_rows <- seq(2, nrow(concentrations_table), by = 2)
+
+log_plot_raw <- data.frame(
+  activity = as.numeric(concentrations_table[measured_rows, 6]),
+  mass_depth = as.numeric(concentrations_table[measured_rows, 12]),
+  uncertainty = as.numeric(concentrations_table[measured_rows, 7])
+)
+
+valid_log_plot <- is.finite(log_plot_raw$activity) &
+  log_plot_raw$activity > 0 &
+  is.finite(log_plot_raw$mass_depth)
+
+log_plot_raw <- log_plot_raw[
+  valid_log_plot,
+  ,
+  drop = FALSE
+]
+
+tlogpb210_md_plotting_table <- data.frame(
+  x = log(log_plot_raw$activity),
+  y = log_plot_raw$mass_depth,
+  x_uncertainty = log_plot_raw$uncertainty /
+    log_plot_raw$activity
+)
+
+tlogpb210_md_plotting_table$x_uncertainty[
+  !is.finite(tlogpb210_md_plotting_table$x_uncertainty) |
+    tlogpb210_md_plotting_table$x_uncertainty < 0
+] <- NA_real_
 tlogpb210_md_plot <- ggplot(
   tlogpb210_md_plotting_table,
   aes(x = x, y = y)
 ) +
   geom_point() +
-  geom_errorbar(
+  geom_segment(
     aes(
-      xmin = x - x_uncertainty,
-      xmax = x + x_uncertainty
-    ),
-    width = 0.2
+      x = x - x_uncertainty,
+      xend = x + x_uncertainty,
+      y = y,
+      yend = y
+    )
   ) +
   geom_smooth(
     method = "lm",
@@ -1907,10 +3444,10 @@ constants_table$value[[7]]  <- surface_area
 constants_table$value[[8]]  <- surface_area_uncer
 
 # 3) This row can now hold a numeric vector (float list)
-if (exists("interval_thicknesses_list")) {
-  constants_table$value[[9]]  <- interval_thicknesses_list   # vector allowed here
+if (!is.null(interval_thicknesses_list)) {
+  constants_table$value[[9]] <- interval_thicknesses_list
 } else {
-  constants_table$value[[9]]  <- interval_thickness
+  constants_table$value[[9]] <- interval_thickness
 }
 
 constants_table$value[[10]] <- core_length
@@ -1941,25 +3478,126 @@ constants_table_csv$value <- vapply(
 
 constants_file_path <- file.path(folder_name, "constants_table.xlsx")
 write_xlsx(constants_table_csv, constants_file_path)
-#start of CFCS section
-CFCS_table=array(data=NA, dim=c(nrow(concentrations_table)/2,6), dimnames=list(NULL,c("zi","mi","ln(Ci)","Time yr","Date (CE)", "Time Uncertainty (yr)")))
-colnames(CFCS_table) <- gsub("delta", "\u0394", colnames(CFCS_table))
-CFCS_table[,1]=na.omit(concentrations_table[,1])
-CFCS_table[,2]=na.omit(concentrations_table[,12])
-for(i in 1:nrow(concentrations_table)){
-  if (i%%2==0){
-    CFCS_table[(i/2),3]=concentrations_table[i,13]
-  }
-}
-CFCS_table=as.data.frame(CFCS_table)
+CFCS_table <- data.frame(
+  zi = as.numeric(
+    concentrations_table[measured_rows, 1]
+  ),
+  
+  mi = as.numeric(
+    concentrations_table[measured_rows, 12]
+  ),
+  
+  `ln(Ci)` = as.numeric(
+    concentrations_table[measured_rows, 13]
+  ),
+  
+  `Time yr` = NA_real_,
+  
+  `Date (CE)` = NA_real_,
+  
+  `Time Uncertainty (yr)` = NA_real_,
+  
+  check.names = FALSE
+)
 
 #generate compaction corrected depths for alternative SAR calculations
 zi_correction <- read_bool("Do you want to calculate compaction corrected linear depths and dry bulk densities for SAR calculations? (True or False) ")
 if (zi_correction==TRUE) {
-  print("select porosity data")
-  file_path_porosity <- file.choose()
-  porosity_data <- read_excel(file_path_porosity,col_names = TRUE,col_types = "numeric", .name_repair = "unique_quiet")
-  porosity_data <- as.data.frame(porosity_data)
+  has_porosity_file= read_bool("Do you have a seperate data file for porosity data? (True or False)")
+  if (has_porosity_file==TRUE){
+  porosity_form_correct <- FALSE
+  
+  n_porosity_sections_required <- length(
+    seq(2, nrow(concentrations_table), by = 2)
+  )
+  
+  while (!porosity_form_correct) {
+    
+    print("Select porosity data")
+    
+    file_path_porosity <- file.choose()
+    
+    porosity_data <- tryCatch(
+      read_excel(
+        file_path_porosity,
+        col_names = TRUE,
+        col_types = "numeric",
+        .name_repair = "unique_quiet"
+      ),
+      error = function(e) {
+        cat(
+          "Could not read the selected porosity file: ",
+          conditionMessage(e),
+          "\n",
+          sep = ""
+        )
+        NULL
+      }
+    )
+    
+    if (is.null(porosity_data)) {
+      next
+    }
+    
+    porosity_data <- as.data.frame(porosity_data)
+    
+    if (ncol(porosity_data) != 2) {
+      print("Porosity data must contain exactly two columns.")
+      next
+    }
+    
+    porosity_matrix <- as.matrix(porosity_data)
+    
+    porosity_value <- porosity_matrix[, 1]
+    porosity_uncertainty <- porosity_matrix[, 2]
+    
+    both_missing <- (
+      is.na(porosity_value) &
+        is.na(porosity_uncertainty)
+    )
+    
+    both_valid <- (
+      is.finite(porosity_value) &
+        porosity_value > 0 &
+        porosity_value < 1 &
+        is.finite(porosity_uncertainty) &
+        porosity_uncertainty > 0 &
+        porosity_uncertainty < 1
+    )
+    
+    if (!all(both_missing | both_valid)) {
+      print(
+        paste(
+          "Each porosity row must contain either two missing values",
+          "or a finite porosity in (0, 1) and a finite uncertainty in [0, 1].",
+          "Uncertainties greater than 1 are not accepted."
+        )
+      )
+      next
+    }
+    
+    if (nrow(porosity_data) < 1) {
+      print("The porosity file contains no data rows.")
+      next
+    }
+    
+    # Extra porosity rows are not used; the model is limited
+    # to the number of measured sediment intervals.
+    if (nrow(porosity_data) > n_porosity_sections_required) {
+      porosity_data <- porosity_data[
+        seq_len(n_porosity_sections_required),
+        ,
+        drop = FALSE
+      ]
+    }
+    
+    porosity_form_correct <- TRUE
+  }
+  }else{
+    print("Calculate porosity from dry bulk density")
+    DBD_por=na.omit(mass_table[,4:5])
+    # now swap in particle density section of DBDCalc
+  }
   measured_phi <- as.numeric(porosity_data[[1]])
   measured_phi_sd <- as.numeric(porosity_data[[2]])
   n_measured <- length(measured_phi)
@@ -1995,18 +3633,47 @@ if (zi_correction==TRUE) {
   if (measured_porosity==TRUE){
     
     # PATHWAY 1: Independently measured surface porosity
-    
+    valid_phi=FALSE
+    while(valid_phi==FALSE){
     phi_0=as.numeric(readline(prompt="Enter surface layer porosity "))
     phi_0_uncer=as.numeric(readline(prompt="Enter surface layer porosity uncertainty "))
-    
+    if (length(phi_0) != 1 ||
+        !is.finite(phi_0) ||
+        phi_0 <= 0 ||
+        phi_0 >= 1) {
+      valid_phi=FALSE
+      print("Estimated surface porosity must be finite and strictly between zero and one.")
+    }else{
+      valid_phi=TRUE
+    }
+    if (length(phi_0_uncer) != 1 ||
+        !is.finite(phi_0_uncer) ||
+        phi_0_uncer <= 0 ||
+        phi_0_uncer >= 1) {
+      valid_phi=FALSE
+      print("Estimated surface porosity must be finite and strictly between zero and one.")
+    }
+    }
     phi_0_variance <- phi_0_uncer^2
     Cov_phi0_measured <- numeric(n_measured)
     
   }else{
     
     # PATHWAY 2: Regression-derived surface porosity
+    measured_rows <- seq(2, nrow(concentrations_table), by = 2)
     
-    porosity_table=array(data=NA, dim=c(10,2), dimnames=list(NULL, c("zi","phi(i)")))
+    if (length(measured_rows) < 10) {
+      stop(
+        paste0(
+          "At least 10 measured sediment intervals are required ",
+          "for the current surface porosity model-selection design. ",
+          "Only ",
+          length(measured_rows),
+          " measured intervals are available."
+        ),
+        call. = FALSE
+      )
+    }
     
     porosity_table <- data.frame(
       zi = as.numeric(zi_correction_table[seq(2, 20, by = 2), 2]),
@@ -2075,16 +3742,51 @@ if (zi_correction==TRUE) {
     
     selection_complete <- FALSE
     
+    if (!any(model_summaries_porosity$Status == "Fitted")) {
+      stop(
+        "No valid porosity models could be fitted.",
+        call. = FALSE
+      )
+    }
+    
     while (selection_complete == FALSE) {
       
-      best_model_index <- readline(prompt = "Select model (1-8) ")
+      model_choice <- suppressWarnings(
+        as.integer(
+          readline(prompt = "Select model (1-8) ")
+        )
+      )
+      
+      if (length(model_choice) != 1 ||
+          is.na(model_choice) ||
+          model_choice < 1 ||
+          model_choice > nrow(model_summaries_porosity)) {
+        
+        cat("Invalid model selection. Enter an integer from 1 to 8.\n")
+        next
+      }
+      
+      if (model_summaries_porosity$Status[model_choice] != "Fitted") {
+        
+        cat("The selected model was not successfully fitted. Choose another model.\n")
+        next
+      }
+      
+      best_model_index <- as.character(model_choice)
       
       best_model <- porosity_model_list[[best_model_index]]
+      
+      if (is.null(best_model)) {
+        cat("The selected model is unavailable. Choose another model.\n")
+        next
+      }
       
       print("Estimated surface porosity")
       print(unname(coef(best_model)[1]))
       
-      selection_complete <- read_bool( "Accept model selection? (True or False) ")
+      selection_complete <- read_bool(
+        "Accept model selection? (True or False) "
+      )
     }
     
     best_model <- porosity_model_list[[best_model_index]]
@@ -2092,6 +3794,16 @@ if (zi_correction==TRUE) {
     
     beta <- coef(best_model)
     phi_0 <- unname(beta["(Intercept)"])
+    if (length(phi_0) != 1 ||
+        !is.finite(phi_0) ||
+        phi_0 <= 0 ||
+        phi_0 >= 1) {
+      
+      stop(
+        "Estimated surface porosity must be finite and strictly between zero and one.",
+        call. = FALSE
+      )
+    }
   }
   
   
@@ -2259,7 +3971,21 @@ if (zi_correction==TRUE) {
       t(A_ols)
     
     phi_0_variance <- Sigma_beta[1, 1]
+    if (!is.finite(phi_0_variance) || phi_0_variance < 0) {
+      stop(
+        "Invalid variance for estimated surface porosity.",
+        call. = FALSE
+      )
+    }
+    
     phi_0_uncer <- sqrt(phi_0_variance)
+    
+    if (!is.finite(phi_0_uncer)) {
+      stop(
+        "Invalid uncertainty for estimated surface porosity.",
+        call. = FALSE
+      )
+    }
     
     # Covariance between surface porosity and original measurements
     
@@ -2393,73 +4119,234 @@ if (zi_correction==TRUE) {
   dir.create(folder_name_depth)
   depth_corr_path <- file.path(folder_name_depth, "uncompacted_depth_table.xlsx")
   write_xlsx(zi_correction_table, depth_corr_path)
-  if (exists("model_summaries_porosity")){
-  write_xlsx(model_summaries_porosity, path = "Depth Correction/porosity_model_summaries.xlsx")
+  if (!is.null(model_summaries_porosity)) {
+    write_xlsx(
+      model_summaries_porosity,
+      path = "Depth Correction/porosity_model_summaries.xlsx"
+    )
   }
   }
 
 #start of SAZ auto detection
-SAZ_auto_detect=na.omit(concentrations_table[,6])
-SAZ_auto_detect=as.data.frame(SAZ_auto_detect)
-SAZ_auto_detect$X.2=na.omit(concentrations_table[,1])
-SAZ_auto_detect=as.data.frame(SAZ_auto_detect)
+
+measured_rows <- seq(
+  2,
+  nrow(concentrations_table),
+  by = 2
+)
+
+SAZ_auto_detect <- data.frame(
+  interval_index = seq_along(measured_rows),
+  
+  activity = as.numeric(
+    concentrations_table[measured_rows, 6]
+  ),
+  
+  depth = as.numeric(
+    concentrations_table[measured_rows, 1]
+  )
+)
+
 # Perform analysis
-detect_pb210_reworking_top <- function(x, y,
-                                       hmin = 3,
-                                       slope_tol = NULL,      # dpm/g per cm; if NULL, data-driven
-                                       alpha_diff = 0.05,     # slope differs below vs above (want small p)
-                                       min_rise = NULL) {     # require mean(below)-mean(top) >= min_rise
+detect_pb210_reworking_top <- function(
+    x,
+    y,
+    hmin = 3,
+    slope_tol = NULL,
+    alpha_diff = 0.05,
+    alpha_flat = 0.10,
+    min_rise = NULL,
+    prefer_deep=FALSE
+) {
   
-  x <- as.numeric(x); y <- as.numeric(y)
+  x <- as.numeric(x)
+  y <- as.numeric(y)
+  
+  if (length(x) != length(y)) {
+    stop("Depth and activity vectors must have equal lengths.")
+  }
+  
+  # Preserve original positions.
   ok <- is.finite(x) & is.finite(y)
-  x <- x[ok]; y <- y[ok]
   
-  o <- order(x)
-  x <- x[o]; y <- y[o]
+  original_idx <- which(ok)
+  
+  x <- x[ok]
+  y <- y[ok]
   
   n <- length(y)
+  
   if (n < 2 * hmin + 1) {
-    return(list(present = FALSE, idx = integer(0), reason = "too_few_points"))
+    return(list(
+      present = FALSE,
+      idx = integer(0),
+      reason = "too_few_points"
+    ))
   }
   
+  # Require unique, strictly increasing depths.
+  if (any(!is.finite(diff(x))) ||
+      any(diff(x) <= 0)) {
+    
+    stop(
+      "SAZ detection requires strictly increasing, unique depth values.",
+      call. = FALSE
+    )
+  }
+  
+  # Data-driven slope tolerance.
   if (is.null(slope_tol)) {
-    b_global <- coef(lm(y ~ x))[2]
-    noise_floor <- 0.25 * stats::mad(diff(y), constant = 1)
-    slope_tol <- max(0.1 * abs(b_global), noise_floor)
-    if (!is.finite(slope_tol) || slope_tol <= 0) slope_tol <- noise_floor
+    
+    global_fit <- lm(y ~ x)
+    
+    b_global <- unname(coef(global_fit)[2])
+    
+    local_slopes <- diff(y) / diff(x)
+    
+    local_slopes <- local_slopes[
+      is.finite(local_slopes)
+    ]
+    
+    noise_floor <- if (length(local_slopes) >= 2) {
+      
+      0.25 * stats::mad(
+        local_slopes,
+        constant = 1
+      )
+      
+    } else {
+      
+      0
+    }
+    
+    if (!is.finite(noise_floor) || noise_floor < 0) {
+      noise_floor <- 0
+    }
+    
+    slope_tol <- max(
+      0.1 * abs(b_global),
+      noise_floor
+    )
   }
   
+  if (!is.finite(slope_tol) || slope_tol < 0) {
+    stop("Invalid SAZ slope tolerance.")
+  }
+  
+  # Default minimum rise.
   if (is.null(min_rise)) {
-    min_rise <- stats::mad(y, constant = 1)
-    if (!is.finite(min_rise) || min_rise < 0) min_rise <- 0
+    
+    min_rise <- stats::mad(
+      y,
+      constant = 1
+    )
+    
+    if (!is.finite(min_rise) || min_rise < 0) {
+      min_rise <- 0
+    }
   }
   
-  # j = last index of the "flat top" segment (top = 1:j, below = (j+1):n)
+  if (!is.finite(min_rise) || min_rise < 0) {
+    stop("Invalid minimum SAZ rise.")
+  }
+  
+  # Candidate j is the last observation in the flat top.
   j_grid <- hmin:(n - hmin)
   
   rows <- lapply(j_grid, function(j) {
+    
     top <- 1:j
     bot <- (j + 1):n
     
-    fit_top <- lm(y[top] ~ x[top])
-    fit_bot <- lm(y[bot] ~ x[bot])
+    fit_top <- tryCatch(
+      lm(y[top] ~ x[top]),
+      error = function(e) NULL
+    )
+    
+    fit_bot <- tryCatch(
+      lm(y[bot] ~ x[bot]),
+      error = function(e) NULL
+    )
+    
+    if (is.null(fit_top) || is.null(fit_bot)) {
+      return(NULL)
+    }
     
     b_top <- unname(coef(fit_top)[2])
     b_bot <- unname(coef(fit_bot)[2])
     
-    se_top <- summary(fit_top)$coefficients[2, 2]
-    se_bot <- summary(fit_bot)$coefficients[2, 2]
+    se_top <- tryCatch(
+      summary(fit_top)$coefficients[2, 2],
+      error = function(e) NA_real_
+    )
+    
+    se_bot <- tryCatch(
+      summary(fit_bot)$coefficients[2, 2],
+      error = function(e) NA_real_
+    )
+    
+    p_flat <- tryCatch(
+      summary(fit_top)$coefficients[2, 4],
+      error = function(e) NA_real_
+    )
     
     df_top <- length(top) - 2
     df_bot <- length(bot) - 2
     
-    # slope difference test (want significant)
-    tdiff <- (b_bot - b_top) / sqrt(se_top^2 + se_bot^2)
-    df_diff <- (se_top^2 + se_bot^2)^2 / ((se_top^4 / df_top) + (se_bot^4 / df_bot))
-    p_diff <- 2 * pt(abs(tdiff), df = df_diff, lower.tail = FALSE)
+    if (!all(is.finite(c(
+      b_top,
+      b_bot,
+      se_top,
+      se_bot,
+      p_flat
+    ))) ||
+    se_top < 0 ||
+    se_bot < 0 ||
+    df_top <= 0 ||
+    df_bot <= 0) {
+      
+      return(NULL)
+    }
+    
+    variance_sum <- se_top^2 + se_bot^2
+    
+    if (!is.finite(variance_sum) ||
+        variance_sum <= 0) {
+      
+      return(NULL)
+    }
+    
+    tdiff <- (b_bot - b_top) /
+      sqrt(variance_sum)
+    
+    denominator_df <-
+      (se_top^4 / df_top) +
+      (se_bot^4 / df_bot)
+    
+    if (!is.finite(denominator_df) ||
+        denominator_df <= 0) {
+      
+      return(NULL)
+    }
+    
+    df_diff <- variance_sum^2 /
+      denominator_df
+    
+    if (!is.finite(df_diff) ||
+        df_diff <= 0) {
+      
+      return(NULL)
+    }
+    
+    p_diff <- 2 * pt(
+      abs(tdiff),
+      df = df_diff,
+      lower.tail = FALSE
+    )
     
     mu_top <- mean(y[top])
     mu_bot <- mean(y[bot])
+    
     rise <- mu_bot - mu_top
     
     data.frame(
@@ -2470,17 +4357,35 @@ detect_pb210_reworking_top <- function(x, y,
       slope_top = b_top,
       abs_slope_top = abs(b_top),
       slope_bot = b_bot,
+      p_flat = p_flat,
       p_diff = p_diff,
       rise = rise
     )
   })
   
+  rows <- Filter(Negate(is.null), rows)
+  
+  if (length(rows) == 0) {
+    return(list(
+      present = FALSE,
+      idx = integer(0),
+      reason = "no_valid_regression_candidates"
+    ))
+  }
+  
   tab <- do.call(rbind, rows)
   
-  keep <- with(tab,
-               abs_slope_top <= slope_tol &
-                 p_diff <= alpha_diff &
-                 rise >= min_rise)
+  keep <- with(
+    tab,
+    is.finite(abs_slope_top) &
+      is.finite(p_flat) &
+      is.finite(p_diff) &
+      is.finite(rise) &
+      abs_slope_top <= slope_tol &
+      p_flat >= alpha_flat &
+      p_diff <= alpha_diff &
+      rise >= min_rise
+  )
   
   if (!any(keep)) {
     return(list(
@@ -2493,11 +4398,16 @@ detect_pb210_reworking_top <- function(x, y,
   }
   
   cand <- tab[keep, , drop = FALSE]
-  best <- cand[order(cand$j), ][1, , drop = FALSE]   # earliest end-of-flat-top
+  
+  if (prefer_deep) {
+    best <- cand[which.max(cand$j), , drop = FALSE]
+  } else {
+    best <- cand[which.min(cand$j), , drop = FALSE]
+  }
   
   list(
     present = TRUE,
-    idx = best$j,              # last index in the flat top (after sorting by depth)
+    idx = original_idx[best$j],
     x_end_top = best$x_end_top,
     slope_top = best$slope_top,
     slope_tol = slope_tol,
@@ -2508,9 +4418,14 @@ detect_pb210_reworking_top <- function(x, y,
 }
 
 # Use (y = dpm/g, x = cm)
-y <- SAZ_auto_detect[, 1]
-x <- SAZ_auto_detect[, 2]
-res_top <- detect_pb210_reworking_top(x, y, hmin = 3)
+y <- SAZ_auto_detect$activity
+x <- SAZ_auto_detect$depth
+
+res_top <- detect_pb210_reworking_top(
+  x,
+  y,
+  hmin = 3
+)
 
 res_top$present
 res_top$idx        # end index of the flat mixed layer
@@ -2523,88 +4438,266 @@ if (res_top$present==TRUE) {
   cat("No SAZ detected.\n")
 }
 # end of SAZ auto detection
-CFCS_modeling_complete=FALSE
-SAZ_depth=0
-  surface_table=array(data=NA, dim=c(nrow(concentrations_table)/2,3), dimnames=list(NULL, c("x","y", "x_uncertainty")))
-  surface_table[,1]=na.omit(concentrations_table[,6])
-  surface_table[,2]=na.omit(concentrations_table[,1])
-  surface_table[,3]=na.omit(concentrations_table[,7])
-  surface_table=as.data.frame(surface_table)
-  surface_table_plot <- ggplot(
-    surface_table,
-    aes(x = x, y = y)
+CFCS_modeling_complete <- FALSE
+
+# SAZ_depth is the original measured-interval index.
+# Zero means no surface active zone was identified.
+SAZ_depth <- 0L
+
+# Original interval represented by the first row of CFCS_table.
+SAZ_CFCS_row <- 1L
+
+measured_rows <- seq(
+  2,
+  nrow(concentrations_table),
+  by = 2
+)
+
+n_measured_intervals <- length(measured_rows)
+
+# CFCS_table contains one row for every measured interval.
+if (nrow(CFCS_table) != n_measured_intervals) {
+  stop(
+    "CFCS_table does not align with the measured intervals in concentrations_table.",
+    call. = FALSE
+  )
+}
+
+# Retain every measured interval, including missing observations.
+surface_table <- data.frame(
+  interval_index = seq_len(n_measured_intervals),
+  cfcs_row = seq_len(n_measured_intervals),
+  activity = as.numeric(
+    concentrations_table[measured_rows, 6]
+  ),
+  depth = as.numeric(
+    concentrations_table[measured_rows, 1]
+  ),
+  x_uncertainty = as.numeric(
+    concentrations_table[measured_rows, 7]
+  )
+)
+
+# At least three finite activity-depth pairs must be available.
+valid_surface <- is.finite(surface_table$activity) &
+  is.finite(surface_table$depth)
+
+if (sum(valid_surface) < 3) {
+  stop(
+    "At least three finite paired excess-activity and depth measurements are required for SAZ determination.",
+    call. = FALSE
+  )
+}
+
+# Invalid uncertainties are omitted from the error bars,
+# but their corresponding observations remain in the table.
+surface_table$x_uncertainty[
+  !is.finite(surface_table$x_uncertainty) |
+    surface_table$x_uncertainty < 0
+] <- NA_real_
+
+# Plot all available observations without removing missing rows.
+surface_table_plot <- ggplot(
+  surface_table,
+  aes(x = activity, y = depth)
+) +
+  geom_segment(
+    aes(
+      x = activity - x_uncertainty,
+      xend = activity + x_uncertainty,
+      y = depth,
+      yend = depth
+    ),
+    na.rm = TRUE
   ) +
-    geom_errorbar(
-      aes(
-        xmin = x - x_uncertainty,
-        xmax = x + x_uncertainty
-      ),
-      width = 0.2
-    ) +
-    geom_point() +
-    labs(
-      title = "Excess Pb-210 vs Mid Depth",
-      x = "Excess Pb-210 (dpm/g)",
-      y = "Mid Depth (cm)"
-    ) +
-    dynamic_scale(
-      surface_table,
-      "x"
-    ) +
-    dynamic_scale(
-      surface_table,
-      "y",
-      axis = "y",
-      reverse = TRUE
-    ) +
-    theme_minimal()
+  geom_point(na.rm = TRUE) +
+  labs(
+    title = "Excess Pb-210 vs Mid Depth",
+    x = "Excess Pb-210 (dpm/g)",
+    y = "Mid Depth (cm)"
+  ) +
+  dynamic_scale(
+    surface_table,
+    "activity"
+  ) +
+  dynamic_scale(
+    surface_table,
+    "depth",
+    axis = "y",
+    reverse = TRUE
+  ) +
+  theme_minimal()
+
+print(surface_table_plot)
+
+print("Check for surface active zone")
+
+SAZ_determination_complete <- FALSE
+
+while (!SAZ_determination_complete) {
   
-  print(surface_table_plot)
-  attributes(surface_table)$na.action <- NULL
-  print("check for surface active zone")
-  SAZ_determination_complete = FALSE
+  SAZ_view <- suppressWarnings(
+    as.numeric(
+      readline(
+        prompt = paste(
+          "How many consecutive interval rows do you wish to view for surface active zone determination? "
+        )
+      )
+    )
+  )
   
-  while (!SAZ_determination_complete) {
-    SAZ_view = as.numeric(readline(prompt = "How many datapoints do you wish to view for surface active zone determination? "))
+  if (length(SAZ_view) != 1 ||
+      !is.finite(SAZ_view) ||
+      SAZ_view != floor(SAZ_view) ||
+      SAZ_view < 1 ||
+      SAZ_view > nrow(surface_table)) {
     
-    # Ensure SAZ_view is valid
-    if (SAZ_view <= 0 || SAZ_view > nrow(surface_table)) {
-      cat("Please enter a valid number of datapoints.\n")
+    cat(
+      "Please enter a valid whole number of interval rows.\n"
+    )
+    
+    next
+  }
+  
+  # Display the first SAZ_view original intervals.
+  # Missing observations remain visible as NA.
+  temp_surface_table <- surface_table[
+    seq_len(SAZ_view),
+    c("interval_index", "activity", "depth"),
+    drop = FALSE
+  ]
+  
+  colnames(temp_surface_table) <- c(
+    "Measured Interval",
+    "Excess Pb-210 (dpm/g)",
+    "Mid Depth (cm)"
+  )
+  
+  print(temp_surface_table)
+  
+  surface_active_zone_check <- read_bool(
+    "Does this core have a surface active zone? (True or False) "
+  )
+  
+  if (!surface_active_zone_check) {
+    
+    SAZ_depth <- 0L
+    SAZ_CFCS_row <- 1L
+    
+    SAZ_determination_complete <- TRUE
+    
+  } else {
+    
+    SAZ_depth <- suppressWarnings(
+      as.numeric(
+        readline(
+          prompt = "At what measured interval index does the surface active zone terminate? "
+        )
+      )
+    )
+    
+    selected_row <- if (
+      length(SAZ_depth) == 1 &&
+      is.finite(SAZ_depth) &&
+      SAZ_depth == floor(SAZ_depth)
+    ) {
+      match(SAZ_depth, surface_table$interval_index)
+    } else {
+      NA_integer_
+    }
+    
+    valid_SAZ_depth <- (
+      length(selected_row) == 1 &&
+        !is.na(selected_row) &&
+        selected_row %in% seq_len(SAZ_view) &&
+        is.finite(surface_table$activity[selected_row]) &&
+        is.finite(surface_table$depth[selected_row])
+    )
+    
+    if (!valid_SAZ_depth) {
+      
+      cat(
+        "Invalid SAZ index. Select a displayed interval with finite activity and depth.\n"
+      )
+      
       next
     }
     
-    # Create a temporary table for viewing
-    temp_surface_table = surface_table[1:SAZ_view, 1:2]
-    rownames(temp_surface_table) = as.character(seq(1, SAZ_view))
-    colnames(temp_surface_table) = c("Excess Pb-210 (dpm/g)", "Mid Depth (cm)")
-    attributes(temp_surface_table)$na.action <- NULL
-    print(temp_surface_table)
+    accept_determination <- read_bool(
+      "Accept current surface active zone determination? (True or False) "
+    )
     
-    surface_active_zone_check = read_bool( "Does this core have a surface active zone? (True or False) ")
-    
-    if (tolower(surface_active_zone_check) == "false") {
-      SAZ_determination_complete = TRUE
-    } else if (tolower(surface_active_zone_check) == "true") {
-      SAZ_depth = as.numeric(readline(prompt = "At what index does the surface active zone terminate? "))
+    if (accept_determination) {
       
-      # Ensure SAZ_depth is valid
-      if (SAZ_depth < 1 || SAZ_depth > nrow(CFCS_table)) {
-        cat("Please enter a valid index for SAZ depth.\n")
-        next
+      SAZ_CFCS_row <- as.integer(
+        surface_table$cfcs_row[selected_row]
+      )
+      
+      if (length(SAZ_CFCS_row) != 1 ||
+          !is.finite(SAZ_CFCS_row) ||
+          SAZ_CFCS_row < 1 ||
+          SAZ_CFCS_row > nrow(CFCS_table)) {
+        
+        stop(
+          "SAZ index could not be mapped to a valid CFCS row.",
+          call. = FALSE
+        )
       }
       
-      accept_determination = read_bool( "Accept current surface active zone determination? (True or False) ")
+      # Retain the SAZ termination interval as the first
+      # interval in the CFCS modeling table.
+      CFCS_table <- CFCS_table[
+        SAZ_CFCS_row:nrow(CFCS_table),
+        ,
+        drop = FALSE
+      ]
       
-      if (tolower(accept_determination) == "true") {
-        # Only trim the CFCS_table after acceptance
-        CFCS_table = CFCS_table[SAZ_depth:nrow(CFCS_table), ]
-        SAZ_determination_complete = TRUE  # Exit the loop after accepting the determination
-      }
+      SAZ_determination_complete <- TRUE
     }
   }
+}
+
 print("start of CFCS analysis")
 print("MAR modeling")
 while (CFCS_modeling_complete==FALSE){
+  MAR_fitting_fail <- FALSE
+  CFCS_manual_eval=FALSE
+  objects_to_reset <- c(
+    "list_of_models",
+    "number_of_models",
+    "changepoint_list",
+    "number_of_changepoints",
+    "list_of_models_MAR",
+    "list_of_models_SAR",
+    "list_of_models_ccSAR",
+    "changepoint_detection_model",
+    "changepoint_detection_model_MAR",
+    "changepoint_detection_model_SAR",
+    "MAR_indexes",
+    "SAR_indexes",
+    "estimated_breakpoints",
+    "model_data_vals_SAR",
+    "model_data_vals_ccSAR",
+    "model_data_vals_MAR",
+    "segmented_model",
+    "segmented_summary",
+    "segment_counts",
+    "segment_bounds",
+    "initial_indexes",
+    ""
+  )
+  
+  objects_to_remove <- intersect(
+    objects_to_reset,
+    ls(envir = script_env)
+  )
+  
+  if (length(objects_to_remove) > 0L) {
+    rm(
+      list = objects_to_remove,
+      envir = script_env
+    )
+  }
   MAR_model_plot <- ggplot(
     CFCS_table,
     aes(
@@ -2636,42 +4729,296 @@ while (CFCS_modeling_complete==FALSE){
     )
   
   print(MAR_model_plot)
-  changepoint_detection_model = lm(`ln(Ci)` ~ mi, data = CFCS_table, na.action = na.exclude)
-  number_of_models=as.numeric(readline(prompt = "How many models do you wish to try? "))
-  while(number_of_models>=nrow(CFCS_table)/3){
-    number_of_models=as.numeric(readline(prompt = "Too many models suggested! Enter lower number "))
+  
+  usable_rows <- which(
+    is.finite(CFCS_table$mi) &
+      is.finite(CFCS_table$`ln(Ci)`)
+  )
+  
+  if (length(usable_rows) < 3 ||
+      length(unique(CFCS_table$mi[usable_rows])) < 2) {
+    
+    stop(
+      "Insufficient complete observations or unique mass-depth values for CFCS regression.",
+      call. = FALSE
+    )
   }
-  number_of_changepoints=number_of_models-1
-  changepoint_list=c()
-  if (number_of_changepoints>0){
-    for (i in 1:number_of_changepoints){
-      changepoint_list[i]=as.numeric(readline(prompt = "Enter cumulative mass depth change-point(s) "))
-    }
-    if (any(changepoint_list > CFCS_table[nrow(CFCS_table), 2])) {
-      print("Entered value(s) greater than maximum cumulative mass depth!")
-      changepoint_list[i]=as.numeric(readline(prompt = "Enter cumulative mass depth change-point(s) "))
-    }
-    segmented_model <- segmented(changepoint_detection_model, seg.Z = ~ mi, psi = list(mi = changepoint_list))
-    estimated_breakpoints <- summary(segmented_model)$psi[, "Est."]
-    estimated_breakpoints=unlist(estimated_breakpoints, use.names = FALSE)
-    MAR_indexes <- numeric(length(estimated_breakpoints))
-    for (i in 1:length(estimated_breakpoints)) {
+  
+  changepoint_detection_model = lm(`ln(Ci)` ~ mi, data = CFCS_table, na.action = na.exclude)
+  
+  # Each segment must contain at least three complete observations.
+  max_models <- floor((n_usable - 1) / 2)
+  
+  if (max_models < 1) {
+    stop(
+      "Insufficient complete observations for the requested CFCS model.",
+      call. = FALSE
+    )
+  }
+  
+  number_of_models_valid <- FALSE
+  
+  while (!number_of_models_valid) {
+    
+    number_of_models <- suppressWarnings(
+      as.numeric(
+        readline(
+          prompt = "How many models do you wish to try? "
+        )
+      )
+    )
+    
+    if (length(number_of_models) != 1 ||
+        !is.finite(number_of_models) ||
+        number_of_models < 1 ||
+        number_of_models != floor(number_of_models) ||
+        number_of_models > max_models) {
       
-      MAR_indexes[i]<- which.min(abs(CFCS_table[,2]-estimated_breakpoints[i]))
+      cat(
+        "Enter a whole number of models between 1 and ",
+        max_models,
+        ".\n",
+        sep = ""
+      )
+      
+    } else {
+      
+      number_of_models_valid <- TRUE
     }
+  }
+  
+  number_of_changepoints <- number_of_models - 1
+  
+  changepoint_list <- numeric(0)
+  
+  if (number_of_changepoints > 0) {
+    
+    mi_values <- CFCS_table$mi[usable_rows]
+    
+    mi_range <- range(mi_values)
+    
+    changepoints_valid <- FALSE
+    
+    while (!changepoints_valid) {
+      
+      changepoint_list <- numeric(number_of_changepoints)
+      
+      for (i in seq_len(number_of_changepoints)) {
+        
+        changepoint_list[i] <- suppressWarnings(
+          as.numeric(
+            readline(
+              prompt = "Enter initial mass-depth change point: "
+            )
+          )
+        )
+      }
+      
+      if (any(!is.finite(changepoint_list))) {
+        
+        cat(
+          "Every change point must be finite.\n"
+        )
+        
+        next
+      }
+      
+      if (any(changepoint_list <= mi_range[1]) ||
+          any(changepoint_list >= mi_range[2])) {
+        
+        cat(
+          "Change points must lie strictly inside the observed mass-depth range.\n"
+        )
+        
+        next
+      }
+      
+      if (any(diff(changepoint_list) <= 0)) {
+        
+        cat(
+          "Change points must be strictly increasing and unique.\n"
+        )
+        
+        next
+      }
+      
+      # Map initial mass-depth estimates to the nearest
+      # complete observation rows.
+      initial_indexes <- vapply(
+        changepoint_list,
+        function(x) {
+          usable_rows[
+            which.min(abs(CFCS_table$mi[usable_rows] - x))
+          ]
+        },
+        integer(1)
+      )
+      
+      if (anyDuplicated(initial_indexes) > 0 ||
+          any(diff(initial_indexes) <= 0)) {
+        
+        cat(
+          "Initial change points must map to distinct, ordered observations.\n"
+        )
+        
+        next
+      }
+      
+      segment_bounds <- c(
+        1L,
+        initial_indexes,
+        nrow(CFCS_table)
+      )
+      
+      segment_counts <- vapply(
+        seq_len(number_of_models),
+        function(j) {
+          sum(
+            usable_rows >= segment_bounds[j] &
+              usable_rows <= segment_bounds[j + 1]
+          )
+        },
+        integer(1)
+      )
+      
+      if (any(segment_counts < 3)) {
+        
+        cat(
+          "Each proposed model segment must contain at least three complete observations.\n"
+        )
+        
+        next
+      }
+      
+      changepoints_valid <- TRUE
+    }
+    
+    segmented_model <- tryCatch(
+      segmented(
+        changepoint_detection_model,
+        seg.Z = ~ mi,
+        psi = list(mi = changepoint_list)
+      ),
+      error = function(e) {
+        cat(
+          "Automatic segmented regression failed: ",
+          conditionMessage(e),
+          "\n",
+          sep = ""
+        )
+        NULL
+      }
+    )
+    
+    MAR_fitting_fail <- is.null(segmented_model)
+    
+    if (!MAR_fitting_fail) {
+      
+      segmented_summary <- tryCatch(
+        summary(segmented_model),
+        error = function(e) NULL
+      )
+      
+      if (is.null(segmented_summary) ||
+          is.null(segmented_summary$psi) ||
+          !"Est." %in% colnames(segmented_summary$psi)) {
+        
+        MAR_fitting_fail <- TRUE
+        
+      } else {
+        
+        estimated_breakpoints <- as.numeric(
+          segmented_summary$psi[, "Est."]
+        )
+        
+        if (length(estimated_breakpoints) != number_of_changepoints ||
+            any(!is.finite(estimated_breakpoints))) {
+          MAR_fitting_fail <- TRUE
+        }
+      }
+    }
+    
+    if (MAR_fitting_fail) {
+      
+      CFCS_manual_eval <- TRUE
+      
+      cat(
+        "Automatic MAR fitting failed. ",
+        "Enter model change points manually.\n",
+        sep = ""
+      )
+      
+    } else {
+      
+      MAR_indexes <- vapply(
+        estimated_breakpoints,
+        function(x) {
+          usable_rows[
+            which.min(abs(CFCS_table$mi[usable_rows] - x))
+          ]
+        },
+        integer(1)
+      )
+      
+      segment_bounds <- c(1, MAR_indexes, nrow(CFCS_table))
+      
+      segment_counts <- vapply(
+        seq_len(length(segment_bounds) - 1),
+        function(j) {
+          sum(
+            usable_rows >= segment_bounds[j] &
+              usable_rows <= segment_bounds[j + 1]
+          )
+        },
+        integer(1)
+      )
+      
+      segment_unique_mi <- vapply(
+        seq_len(length(segment_bounds) - 1),
+        function(j) {
+          segment_rows <- usable_rows[
+            usable_rows >= segment_bounds[j] &
+              usable_rows <= segment_bounds[j + 1]
+          ]
+          
+          length(unique(CFCS_table$mi[segment_rows]))
+        },
+        integer(1)
+      )
+      
+      MAR_fitting_fail <- (
+        length(MAR_indexes) != number_of_changepoints ||
+          any(!is.finite(estimated_breakpoints)) ||
+          anyDuplicated(MAR_indexes) > 0 ||
+          any(diff(MAR_indexes) <= 0) ||
+          any(MAR_indexes <= 1) ||
+          any(MAR_indexes >= nrow(CFCS_table)) ||
+          any(segment_counts < 3) ||
+          any(segment_unique_mi < 2)
+      )
+      
+      if (MAR_fitting_fail) {
+        CFCS_manual_eval <- TRUE
+        
+        cat(
+          "Automatic MAR fitting failed: estimated breakpoints ",
+          "do not produce valid segments. Enter model change points manually.\n",
+          sep = ""
+        )
+      }
+    }
+  
+    if (!MAR_fitting_fail) {
     print("estimated change point(s)")
     print(estimated_breakpoints)
     extents=c(1)
     extents <- c(extents, lapply(MAR_indexes, function(x) x))
     extents[length(extents)+1]=nrow(CFCS_table)
     print("nearest model data values")
-    model_data_vals=c()
-    for (i in 1:length(extents)){
-      model_data_vals[[i]]=CFCS_table[extents[[i]],2]
-    }
-    cat(unlist(model_data_vals), sep = " ", fill=TRUE)
+    model_data_vals <- CFCS_table[extents, "mi"]
+    print(model_data_vals)
     print("model data indexes")
-    list_of_models=c()
+    list_of_models=vector("list", number_of_models)
     extents <- unlist(extents, use.names = FALSE)
     print(extents)
     for (i in 1:number_of_models) {
@@ -2688,13 +5035,10 @@ while (CFCS_modeling_complete==FALSE){
       print(paste("Model MAR (g/(cm^2 y))", i))
       print(-decay_const / summary(list_of_models[[i]])$coefficients[2, 1])
       
-      if (
-        (-decay_const /
-         summary(list_of_models[[i]])$coefficients[2, 1]) < 0
-      ) {
-        print(
-          "model assumptions violated! Negative MAR generated, choose different MAR model fit"
-        )
+      if ((-decay_const /summary(list_of_models[[i]])$coefficients[2, 1]) < 0) {
+        print("model assumptions violated! Negative MAR generated, choose different MAR model fit")
+        CFCS_manual_eval=TRUE
+        MAR_fitting_fail=TRUE
       }
     }
     
@@ -2721,7 +5065,11 @@ while (CFCS_modeling_complete==FALSE){
       )
       
       # Retain all valid x-coordinates
-      segment_df <- segment_df[is.finite(segment_df$x), ]
+      segment_df <- segment_df[
+        is.finite(segment_df$x) & is.finite(segment_df$y),
+        ,
+        drop = FALSE
+      ]
       
       lines_df <- rbind(lines_df, segment_df)
     }
@@ -2766,7 +5114,23 @@ while (CFCS_modeling_complete==FALSE){
       )
     
     print(MAR_model_plot)
-  }else{
+    
+    if (!all(vapply(
+      list_of_models,
+      validate_CFCS_model,
+      logical(1)
+    ))) {
+      
+      cat(
+        "At least one automatic CFCS segment has an invalid regression slope or uncertainty.\n"
+      )
+      
+      MAR_fitting_fail <- TRUE
+      CFCS_manual_eval <- TRUE
+    }
+    
+  }
+}else{
     extents=c(1,nrow(CFCS_table))
     print("single model fit")
     print(summary(changepoint_detection_model)$adj.r.squared)
@@ -2795,16 +5159,33 @@ while (CFCS_modeling_complete==FALSE){
         )
     )
     print("single Model MAR (g/(cm^2 y))")
-    print(-decay_const/summary(changepoint_detection_model)$coefficients[2, 1])
-    MAR_final_slope=summary(changepoint_detection_model)$coefficients[2, "Estimate"]
-    MAR_final_slope_err=summary(changepoint_detection_model)$coefficients[2, 2]
-    MAR_final=-decay_const/summary(changepoint_detection_model)$coefficients[2, 1]
-    MAR_final_err=(-decay_const/MAR_final_slope)*sqrt((MAR_final_slope_err/MAR_final_slope)^2+(decay_const_uncer/decay_const)^2)
-    if ((-decay_const/summary(changepoint_detection_model)$coefficients[2, 1])<0){
-      print("model assumptions violated! Negative MAR generated, choose different MAR model fit")
+    if (!validate_CFCS_model(changepoint_detection_model)) {
+      
+      cat(
+        "The single-model CFCS regression is invalid. ",
+        "The slope must be finite and negative, and its uncertainty must be finite.\n",
+        sep = ""
+      )
+      
+      MAR_fitting_fail <- TRUE
+      CFCS_manual_eval <- TRUE
+      
+    } else {
+      
+      MAR_final_slope <- summary(changepoint_detection_model)$coefficients[2, "Estimate"]
+      MAR_final_slope_err <- summary(changepoint_detection_model)$coefficients[2, "Std. Error"]
+      
+      MAR_final <- -decay_const / MAR_final_slope
+      
+      MAR_final_err <- MAR_final * sqrt(
+        (MAR_final_slope_err / MAR_final_slope)^2 +
+          (decay_const_uncer / decay_const)^2
+      )
     }
   }
+  if (MAR_fitting_fail==FALSE){
   CFCS_manual_eval=read_bool( "Do you wish to manually set CFCS models? (True or False) ")
+  }
   if (CFCS_manual_eval==TRUE){
     MAR_model_plot <- ggplot(
       CFCS_table,
@@ -2834,38 +5215,189 @@ while (CFCS_modeling_complete==FALSE){
     print(MAR_model_plot)
     
     
-    changepoint_detection_model = lm(`ln(Ci)` ~ mi, data = CFCS_table, na.action=na.exclude)
-    number_of_models=as.numeric(readline(prompt = "How many models do you wish to try? "))
-    while(number_of_models>=nrow(CFCS_table)/3){
-      number_of_models=as.numeric(readline(prompt = "Too many models suggested! Enter lower number "))
+    changepoint_detection_model <- lm(
+      `ln(Ci)` ~ mi,
+      data = CFCS_table,
+      na.action = na.exclude
+    )
+    
+    usable_rows <- which(
+      is.finite(CFCS_table$mi) &
+        is.finite(CFCS_table$`ln(Ci)`)
+    )
+    
+    n_usable <- length(usable_rows)
+    max_models <- floor((n_usable - 1) / 2)
+    
+    if (max_models < 1) {
+      stop("Insufficient complete observations for CFCS regression.")
     }
-    number_of_changepoints=number_of_models-1
-    changepoint_list=c()
-    if (number_of_changepoints>0){
-      for (i in 1:number_of_changepoints){
-        changepoint_list[i]=as.numeric(readline(prompt = "Enter change-point indices "))
-      }
+    
+    number_of_models_valid <- FALSE
+    
+    while (!number_of_models_valid) {
+      number_of_models <- suppressWarnings(
+        as.numeric(readline(prompt = "How many models do you wish to try? "))
+      )
       
+      if (length(number_of_models) != 1 ||
+          !is.finite(number_of_models) ||
+          number_of_models < 1 ||
+          number_of_models != floor(number_of_models) ||
+          number_of_models > max_models) {
+        
+        print(paste(
+          "Invalid model count. Enter a whole number between 1 and",
+          max_models
+        ))
+        
+      } else {
+        number_of_models_valid <- TRUE
+      }
     }
-    extents=c(1, changepoint_list, length(CFCS_table[,1]))
+    
+    number_of_changepoints <- number_of_models - 1
+    changepoint_list <- numeric(number_of_changepoints)
+    
+    if (number_of_changepoints > 0) {
+      
+      changepoints_valid <- FALSE
+      
+      while (!changepoints_valid) {
+        
+        for (i in seq_len(number_of_changepoints)) {
+          changepoint_list[i] <- suppressWarnings(
+            as.numeric(readline(prompt = "Enter change-point row index: "))
+          )
+        }
+        
+        if (length(changepoint_list) != number_of_changepoints ||
+            any(!is.finite(changepoint_list)) ||
+            any(changepoint_list != floor(changepoint_list))) {
+          print("Every change point must be a finite whole-number row index.")
+          next
+        }
+        
+        if (any(!(changepoint_list %in% usable_rows))) {
+          print(
+            "Each change point must correspond to a row with finite mass depth and finite ln(Ci)."
+          )
+          next
+        }
+        
+        if (any(diff(changepoint_list) <= 0)) {
+          print("Change-point indices must be strictly increasing.")
+          next
+        }
+        
+        segment_bounds <- c(1, changepoint_list, nrow(CFCS_table))
+        
+        segment_counts <- vapply(
+          seq_len(number_of_models),
+          function(j) {
+            sum(
+              usable_rows >= segment_bounds[j] &
+                usable_rows <= segment_bounds[j + 1]
+            )
+          },
+          integer(1)
+        )
+        
+        if (any(segment_counts < 3)) {
+          print("Each model segment must contain at least three complete observations.")
+          next
+        }
+        segment_unique_mi <- vapply(
+          seq_len(number_of_models),
+          function(j) {
+            segment_rows <- usable_rows[
+              usable_rows >= segment_bounds[j] &
+                usable_rows <= segment_bounds[j + 1]
+            ]
+            
+            length(unique(CFCS_table$mi[segment_rows]))
+          },
+          integer(1)
+        )
+        
+        if (any(segment_unique_mi < 2)) {
+          print(
+            "Every model segment must contain at least two distinct mass-depth values."
+          )
+          next
+        }
+        changepoints_valid <- TRUE
+      }
+    }
+    
+    extents <- c(1, changepoint_list, nrow(CFCS_table))
+    
     print("model data indexes")
     print(extents)
+    
     print("model data values (g/cm^2)")
-    model_data_vals <- numeric(length(extents))
-    
-    for (i in seq_along(extents)) {
-      model_data_vals[i] <- CFCS_table[extents[i], 2]
-    }
-    
+    model_data_vals <- CFCS_table[extents, 2]
     print(model_data_vals)
-    list_of_models=c()
+    
+    list_of_models=vector("list", number_of_models)
     for (i in 1:number_of_models){
       list_of_models[[i]]=lm(CFCS_table[extents[i]:extents[i+1],3]~CFCS_table[extents[i]:extents[i+1],2], na.action=na.exclude)
       print(paste("Model Adj. R square",i))
       print(summary(list_of_models[[i]])$adj.r.squared)
       print(paste("Model MAR (g/(cm^2 y))",i))
       print(-decay_const/summary(list_of_models[[i]])$coefficients[2, 1])
-      MAR_model_plot + geom_line(aes(y = fitted(list_of_models[[i]])), color = i, linewidth = 1)
+    }
+    if (!all(vapply(
+      list_of_models,
+      validate_CFCS_model,
+      logical(1)
+    ))) {
+      
+      cat(
+        "At least one manually selected CFCS segment has an invalid regression slope or uncertainty. Please select the models again.\n"
+      )
+      
+      CFCS_modeling_complete <- FALSE
+      
+      next
+    }
+    # Rebuild single-model outputs when manual evaluation selects one model.
+    if (number_of_models == 1) {
+      
+      changepoint_detection_model <- list_of_models[[1]]
+      
+      single_line_df <- data.frame(
+        mi = CFCS_table$mi,
+        fitted_y = coef(changepoint_detection_model)[1] +
+          coef(changepoint_detection_model)[2] * CFCS_table$mi
+      )
+      
+      single_line_df <- single_line_df[
+        is.finite(single_line_df$mi) &
+          is.finite(single_line_df$fitted_y),
+        ,
+        drop = FALSE
+      ]
+      
+      single_line_df <- single_line_df[
+        order(single_line_df$mi),
+        ,
+        drop = FALSE
+      ]
+      
+      single_model_coefficients <- summary(
+        changepoint_detection_model
+      )$coefficients
+      
+      MAR_final_slope <- single_model_coefficients[2, "Estimate"]
+      MAR_final_slope_err <- single_model_coefficients[2, "Std. Error"]
+      
+      MAR_final <- -decay_const / MAR_final_slope
+      
+      MAR_final_err <- MAR_final * sqrt(
+        (MAR_final_slope_err / MAR_final_slope)^2 +
+          (decay_const_uncer / decay_const)^2
+      )
     }
     # Create data frame containing fitted lines
     lines_df <- data.frame()
@@ -2890,7 +5422,11 @@ while (CFCS_modeling_complete==FALSE){
       )
       
       # Retain all valid x-coordinates
-      segment_df <- segment_df[is.finite(segment_df$x), ]
+      segment_df <- segment_df[
+        is.finite(segment_df$x) & is.finite(segment_df$y),
+        ,
+        drop = FALSE
+      ]
       
       lines_df <- rbind(lines_df, segment_df)
     }
@@ -2934,15 +5470,83 @@ while (CFCS_modeling_complete==FALSE){
   }
   CFCS_modeling_complete=read_bool( "Do you wish to accept current CFCS model(s)? (True or False) ")
 }
+validate_rate_model <- function(model) {
+  
+  if (is.null(model)) {
+    return(FALSE)
+  }
+  
+  model_summary <- tryCatch(
+    summary(model),
+    error = function(e) NULL
+  )
+  
+  if (is.null(model_summary)) {
+    return(FALSE)
+  }
+  
+  model_data <- model$model
+  
+  if (is.null(model_data) ||
+      nrow(model_data) < 3 ||
+      ncol(model_data) < 2 ||
+      length(unique(model_data[[2]])) < 2) {
+    return(FALSE)
+  }
+  
+  coefficients <- model_summary$coefficients
+  
+  if (is.null(coefficients) ||
+      nrow(coefficients) < 2 ||
+      !all(c("Estimate", "Std. Error") %in% colnames(coefficients))) {
+    return(FALSE)
+  }
+  
+  slope <- coefficients[2, "Estimate"]
+  slope_error <- coefficients[2, "Std. Error"]
+  
+  is.finite(slope) &&
+    slope < 0 &&
+    is.finite(slope_error) &&
+    slope_error >= 0
+}
+
+fit_validated_rate_model <- function(x, y) {
+  
+  complete <- is.finite(x) & is.finite(y)
+  
+  if (sum(complete) < 3 ||
+      length(unique(x[complete])) < 2) {
+    return(NULL)
+  }
+  
+  x_valid <- x[complete]
+  y_valid <- y[complete]
+  
+  model <- tryCatch(
+    lm(y_valid ~ x_valid),
+    error = function(e) NULL
+  )
+  
+  if (!validate_rate_model(model)) {
+    return(NULL)
+  }
+  
+  model
+}
 print("SAR modeling")
 
-if (surface_active_zone_check==TRUE){
-  for (i in 1:length(extents)){
-    extents[i]=extents[i]+SAZ_depth-1
-    fixer_var=0
-  }
-}else{
-  fixer_var=1
+# Preserve the original CFCS-table model boundaries and define
+# the offset needed to map them to the original core interval index.
+saz_offset <- if (isTRUE(surface_active_zone_check)) {
+  as.integer(SAZ_depth - 1L)
+} else {
+  0L
+}
+
+# Convert model boundaries to original-core interval indices.
+if (saz_offset > 0L) {
+  extents <- extents + saz_offset
 }
 SAR_model_plot <- ggplot(
   CFCS_table,
@@ -2970,24 +5574,62 @@ SAR_model_plot <- ggplot(
   )
 
 print(SAR_model_plot)
-changepoint_detection_model_SAR = lm(`ln(Ci)` ~ zi, data = CFCS_table, na.action=na.exclude)
-
+if (number_of_models == 1) {
+  
+  changepoint_detection_model_SAR <- fit_validated_rate_model(
+    x = as.numeric(CFCS_table$zi),
+    y = as.numeric(CFCS_table$`ln(Ci)`)
+  )
+  
+  if (is.null(changepoint_detection_model_SAR)) {
+    stop(
+      "The single-model SAR regression has insufficient valid data, fewer than two distinct depths, or an invalid slope/uncertainty.",
+      call. = FALSE
+    )
+  }
+}
 if (number_of_changepoints>0){
   model_data_vals_SAR=c()
   for (i in 1:length(extents)){
-    model_data_vals_SAR[[i]]=CFCS_table[(extents[[i]]-(SAZ_depth-1+fixer_var)),1]
+    model_data_vals_SAR[[i]]=CFCS_table[(extents[[i]]-(saz_offset)),1]
   }
   cat(unlist(model_data_vals_SAR), sep = " ", fill=TRUE)
   print("model data indexes")
   print(extents)
-  list_of_models_SAR= vector("list", number_of_models)
-  for (i in 1:number_of_models){
-    list_of_models_SAR[[i]]=lm(CFCS_table[(extents[i]-(SAZ_depth-1+fixer_var)):(extents[i+1]-(SAZ_depth-1+fixer_var)),3]~CFCS_table[(extents[i]-(SAZ_depth-1+fixer_var)):(extents[i+1]-(SAZ_depth-1+fixer_var)),1], na.action=na.exclude)
-    print(paste("Model Adj. R square",i))
+  list_of_models_SAR <- vector("list", number_of_models)
+  
+  for (i in seq_len(number_of_models)) {
+    
+    row_start <- extents[i] - (saz_offset)
+    row_end <- extents[i + 1] - (saz_offset)
+    
+    segment_rows <- seq.int(row_start, row_end)
+    
+    list_of_models_SAR[[i]] <- fit_validated_rate_model(
+      x = as.numeric(CFCS_table[segment_rows, 1]),
+      y = as.numeric(CFCS_table[segment_rows, 3])
+    )
+    
+    if (is.null(list_of_models_SAR[[i]])) {
+      stop(
+        paste(
+          "SAR model segment", i,
+          "has insufficient complete data, fewer than two distinct depths,",
+          "or an invalid regression slope/uncertainty."
+        ),
+        call. = FALSE
+      )
+    }
+    
+    print(paste("Model Adj. R square", i))
     print(summary(list_of_models_SAR[[i]])$adj.r.squared)
-    print(paste("Model SAR (g/(cm^2 yr)",i))
-    print(-decay_const/summary(list_of_models_SAR[[i]])$coefficients[2, 1])
-    SAR_model_plot + geom_line(aes(y = fitted(list_of_models_SAR[[i]])), color = i, linewidth = 1)
+    
+    print(paste("Model SAR (cm/yr)", i))
+    
+    print(
+      -decay_const /
+        coef(list_of_models_SAR[[i]])[2]
+    )
   }
   lines_df_SAR <- data.frame()
   
@@ -2996,8 +5638,8 @@ if (number_of_changepoints>0){
     model_SAR <- list_of_models_SAR[[i]]
     
     x_vals_SAR <- CFCS_table[
-      (extents[i]-(SAZ_depth-1+fixer_var)):
-        (extents[i+1]-(SAZ_depth-1+fixer_var)),
+      (extents[i]-(saz_offset)):
+        (extents[i+1]-(saz_offset)),
       1
     ]
     
@@ -3013,7 +5655,11 @@ if (number_of_changepoints>0){
     )
     
     segment_df_SAR <- segment_df_SAR[
-      is.finite(segment_df_SAR$x), ]
+      is.finite(segment_df_SAR$x) &
+        is.finite(segment_df_SAR$y),
+      ,
+      drop = FALSE
+    ]
     
     lines_df_SAR <- rbind(lines_df_SAR, segment_df_SAR)
   }
@@ -3081,13 +5727,43 @@ if (number_of_changepoints>0){
   )
   
 }
-if (number_of_models==1){
-  extents=c(1,nrow(CFCS_table))
-}
 
-if (exists("zi_correction_table")){
+if (!is.null(zi_correction_table)) {
   print("Uncompacted SAR modeling")
-  CFCS_table$`Uncompacted Mid-Depth (cm)`=na.omit(zi_correction_table[(SAZ_depth*2):nrow(zi_correction_table),"Uncompacted Mid-Depth (cm)"])
+  # Select only measured-interval rows from the compaction table.
+  zi_measured_rows <- seq(
+    2,
+    nrow(zi_correction_table),
+    by = 2
+  )
+  
+  uncompacted_all <- as.numeric(
+    zi_correction_table[
+      zi_measured_rows,
+      "Uncompacted Mid-Depth (cm)"
+    ]
+  )
+  
+  # Select the same original interval range retained in CFCS_table.
+  uncompacted_start_interval <- if (surface_active_zone_check) {
+    SAZ_CFCS_row
+  } else {
+    1L
+  }
+  
+  uncompacted_for_cfcs <- uncompacted_all[
+    uncompacted_start_interval:length(uncompacted_all)
+  ]
+  
+  if (length(uncompacted_for_cfcs) != nrow(CFCS_table)) {
+    stop(
+      "Uncompacted depth values do not align with CFCS_table rows.",
+      call. = FALSE
+    )
+  }
+  
+  # Preserve missing values and their original interval positions.
+  CFCS_table$`Uncompacted Mid-Depth (cm)` <- uncompacted_for_cfcs
   ccSAR_model_plot <- ggplot(
     CFCS_table,
     aes(
@@ -3102,7 +5778,7 @@ if (exists("zi_correction_table")){
     labs(
       x = "Uncompacted Mid Depth (cm)",
       y = "log-scale Excess Pb-210 Activity (dpm/g)",
-      title = "Uncompacted ccSAR Modeling"
+      title = "Uncompacted SAR Modeling"
     ) +
     dynamic_scale(
       CFCS_table,
@@ -3119,25 +5795,64 @@ if (exists("zi_correction_table")){
     )
   
   print(ccSAR_model_plot)
-  changepoint_detection_model_ccSAR = lm(`ln(Ci)` ~ `Uncompacted Mid-Depth (cm)`, data = CFCS_table, na.action=na.exclude)
-  
+  if (number_of_models == 1) {
+    
+    changepoint_detection_model_ccSAR <- fit_validated_rate_model(
+      x = as.numeric(CFCS_table$`Uncompacted Mid-Depth (cm)`),
+      y = as.numeric(CFCS_table$`ln(Ci)`)
+    )
+    
+    if (is.null(changepoint_detection_model_ccSAR)) {
+      stop(
+        "The single-model ccSAR regression has insufficient valid data, fewer than two distinct uncompacted depths, or an invalid slope/uncertainty.",
+        call. = FALSE
+      )
+    }
+  }
   if (number_of_changepoints>0){
     list_of_models_ccSAR=c()
     print("model data values")
     model_data_vals_ccSAR=c()
     for (i in 1:length(extents)){
-      model_data_vals_ccSAR[[i]]=CFCS_table[(extents[[i]]-(SAZ_depth-1+fixer_var)),7]
+      model_data_vals_ccSAR[[i]]=CFCS_table[(extents[[i]]-(saz_offset)),"Uncompacted Mid-Depth (cm)"]
     }
     cat(unlist(model_data_vals_ccSAR), sep = " ", fill=TRUE)
     print("model data indexes")
     print(extents)
-    for (i in 1:number_of_models){
-      list_of_models_ccSAR[[i]]=lm(CFCS_table[(extents[i]-(SAZ_depth-1+fixer_var)):(extents[i+1]-(SAZ_depth-1+fixer_var)),3]~CFCS_table[(extents[i]-(SAZ_depth-1+fixer_var)):(extents[i+1]-(SAZ_depth-1+fixer_var)),7], na.action=na.exclude)
-      print(paste("Model Adj. R square",i))
+    list_of_models_ccSAR <- vector("list", number_of_models)
+    
+    for (i in seq_len(number_of_models)) {
+      
+      row_start <- extents[i] - (saz_offset)
+      row_end <- extents[i + 1] - (saz_offset)
+      
+      segment_rows <- seq.int(row_start, row_end)
+      
+      list_of_models_ccSAR[[i]] <- fit_validated_rate_model(
+        x = as.numeric(CFCS_table[segment_rows, "Uncompacted Mid-Depth (cm)"]),
+        y = as.numeric(CFCS_table[segment_rows, 3])
+      )
+      
+      if (is.null(list_of_models_ccSAR[[i]])) {
+        stop(
+          paste(
+            "ccSAR model segment", i,
+            "has insufficient complete data, fewer than two distinct uncompacted depths,",
+            "or an invalid regression slope/uncertainty."
+          ),
+          call. = FALSE
+        )
+      }
+      
+      print(paste("Model Adj. R square", i))
       print(summary(list_of_models_ccSAR[[i]])$adj.r.squared)
-      print(paste("Model ccSAR (g/(cm^2 yr)",i))
-      print(-decay_const/summary(list_of_models_ccSAR[[i]])$coefficients[2, 1])
-      ccSAR_model_plot + geom_line(aes(y = fitted(list_of_models_ccSAR[[i]])), color = i, linewidth = 1)
+      
+      print(paste("Model ccSAR (cm/yr)", i))
+      
+      print(
+        -decay_const /
+          coef(list_of_models_ccSAR[[i]])[2]
+      )
     }
     lines_df_ccSAR <- data.frame()
     
@@ -3146,9 +5861,9 @@ if (exists("zi_correction_table")){
       model_ccSAR <- list_of_models_ccSAR[[i]]
       
       x_vals_ccSAR <- CFCS_table[
-        (extents[i]-(SAZ_depth-1+fixer_var)):
-          (extents[i+1]-(SAZ_depth-1+fixer_var)),
-        7
+        (extents[i]-(saz_offset)):
+          (extents[i+1]-(saz_offset)),
+        "Uncompacted Mid-Depth (cm)"
       ]
       
       coefficients <- coef(model_ccSAR)
@@ -3236,9 +5951,6 @@ if (exists("zi_correction_table")){
     )
     
   }
-  if (number_of_models==1){
-    extents=c(1,nrow(CFCS_table))
-  }
 }
 depth_correct=0
 if (surface_active_zone_check==TRUE) {
@@ -3313,27 +6025,125 @@ if (number_of_models>=2){
   }
 }
 
-if(surface_active_zone_check==TRUE){
-  has_known_age=read_bool( "Does one of your intervals have an independent age marker? (True or False) ")
-    if (has_known_age==TRUE){
-      known_age_depth=as.numeric(readline(prompt = "Enter marker depth (cm) "))
-      known_age_CE=as.numeric(readline(prompt = "Enter marker age (CE) "))
-      index <- which(CFCS_table$zi == known_age_depth)
-      top_age=known_age_CE+CFCS_table[index,"Time yr"]
-      CFCS_table[1,"Date (CE)"]=top_age
-      for (i in 2:nrow(CFCS_table)){
-        CFCS_table[i,"Date (CE)"]=top_age-CFCS_table[i,"Time yr"]
+absolute_age_anchor_available <- !surface_active_zone_check
+
+if (surface_active_zone_check) {
+  
+  has_known_age <- read_bool(
+    "Does one of your intervals have an independent age marker? (True or False) "
+  )
+  
+  if (has_known_age) {
+    
+    valid_depth <- FALSE
+    
+    while (!valid_depth) {
+      
+      known_age_depth <- suppressWarnings(
+        as.numeric(
+          readline(
+            prompt = "Enter marker depth (cm): "
+          )
+        )
+      )
+      
+      if (length(known_age_depth) != 1 ||
+          !is.finite(known_age_depth) ||
+          known_age_depth < 0) {
+        
+        cat(
+          "Enter a finite, non-negative marker depth.\n"
+        )
+        
+        next
+      }
+      
+      depth_tolerance <- max(
+        1e-8,
+        abs(known_age_depth) * 1e-8
+      )
+      
+      matching_rows <- which(
+        is.finite(CFCS_table$zi) & is.finite(CFCS_table$`Time yr`) &
+          abs(CFCS_table$zi - known_age_depth) <= depth_tolerance
+      )
+      
+      if (length(matching_rows) != 1) {
+        
+        cat(
+          "The entered depth must match exactly one modeled interval midpoint.\n"
+        )
+        
+        next
+      }
+      
+      marker_row <- matching_rows
+      
+      valid_depth <- TRUE
+    }
+    
+    valid_chronometer <- FALSE
+    
+    while (!valid_chronometer) {
+      
+      known_age_CE <- suppressWarnings(
+        as.numeric(
+          readline(
+            prompt = "Enter marker age (CE): "
+          )
+        )
+      )
+      
+      if (length(known_age_CE) != 1 ||
+          !is.finite(known_age_CE) ||
+          known_age_CE > numeric_date) {
+        
+        cat(
+          "Enter a finite marker age no later than the collection date.\n"
+        )
+        
+      } else {
+        
+        valid_chronometer <- TRUE
       }
     }
+    
+    # The modeled elapsed time is relative to the first
+    # interval in the CFCS table.
+    top_age <- known_age_CE +
+      CFCS_table[marker_row, "Time yr"]
+    
+    CFCS_table$`Date (CE)` <- top_age -
+      CFCS_table$`Time yr`
+    
+    absolute_age_anchor_available <- TRUE
+    
+  } else {
+    
+    # Without an independent age marker, a core with an SAZ
+    # has relative ages only, not absolute calendar ages.
+    CFCS_table$`Date (CE)` <- NA_real_
+    
+    absolute_age_anchor_available <- FALSE
+  }
 }
-
 
 folder_name2 = "CFCS modeling data"
 dir.create(folder_name2)
 CFCS_table_path <- file.path(folder_name2, "CFCS_table.xlsx")
-colnames(CFCS_table)[c(1, 2, 3, 5)] <- c("Mid Depth zi cm", "Mass Depth Section mi gcm^-2", "log-scale Excess Pb-210 ln(Ci) dpm/g", "Date CE")
-write_xlsx(as.data.frame(CFCS_table), CFCS_table_path)
-colnames(CFCS_table)[c(1, 2, 3, 5)] <- c("zi","mi","ln(Ci)", "Date (CE)")
+CFCS_table_export <- CFCS_table
+
+colnames(CFCS_table_export)[c(1, 2, 3, 5)] <- c(
+  "Mid Depth zi cm",
+  "Mass Depth Section mi gcm^-2",
+  "log-scale Excess Pb-210 ln(Ci) dpm/g",
+  "Date CE"
+)
+
+write_xlsx(
+  as.data.frame(CFCS_table_export),
+  CFCS_table_path
+)
 # save the MAR/SAR rates and uncertainties to files
 #MAR version
 rownames_MAR_rates=c()
@@ -3383,7 +6193,7 @@ SAR_rates_path <- file.path(folder_name2, "SAR_rates.xlsx")
 write_xlsx(as.data.frame(SAR_rates), SAR_rates_path)
 
 #ccSAR version
-if (exists("zi_correction_table")){
+if (!is.null(zi_correction_table)) {
   rownames_ccSAR_rates=c()
   if (number_of_models==1){
     ccSAR_rates = array(data=NA, dim=c(1, 2),dimnames=list(NULL, c("ccSAR (cm/yr)", "uncertainty")))
@@ -3434,7 +6244,7 @@ if (number_of_models==1){
     
     # If coefficients were extracted, add the model name
     if (nrow(MAR_model_summary) > 0) {
-      MAR_model_summary$Model <- "Changepoint Detection Model"
+      MAR_model_summary$Model <- "Single CFCS Model"
     }
   } else {
     cat("The changepoint_detection_model is NULL or invalid.\n")
@@ -3474,7 +6284,7 @@ if (number_of_models==1){
     
     # If coefficients were extracted, add the model name
     if (nrow(SAR_model_summary) > 0) {
-      SAR_model_summary$Model <- "Changepoint Detection Model"
+      SAR_model_summary$Model <- "Single CFCS Model"
     }
   } else {
     cat("The changepoint_detection_model is NULL or invalid.\n")
@@ -3484,7 +6294,7 @@ if (number_of_models==1){
   write_xlsx(SAR_model_summary, path = "CFCS modeling data/SAR_model_summary.xlsx")
 
   #ccSAR version
-  if (exists("zi_correction_table")){
+  if (!is.null(zi_correction_table)) {
     ccSAR_model_summary <- data.frame(Model = character(),
                                       Coefficient = character(),
                                       Estimate = numeric(),
@@ -3503,7 +6313,7 @@ if (number_of_models==1){
       for (i in 1:nrow(coefficients)) {
         ccSAR_model_summary <- rbind(ccSAR_model_summary, 
                                      data.frame(Model = "Single Model",
-                                                Coefficient = rownames(coefficients)[i],
+                                                Coefficient = ifelse(rownames(coefficients)[i] == "(Intercept)", "Intercept", "Slope"),  # CHANGED
                                                 Estimate = coefficients[i, "Estimate"],
                                                 Std.Error = coefficients[i, "Std. Error"],
                                                 t.value = coefficients[i, "t value"],
@@ -3514,7 +6324,7 @@ if (number_of_models==1){
       
       # If coefficients were extracted, add the model name
       if (nrow(ccSAR_model_summary) > 0) {
-        ccSAR_model_summary$Model <- "Changepoint Detection Model"
+        ccSAR_model_summary$Model <- "Single CFCS Model"
       }
     } else {
       cat("The changepoint_detection_model is NULL or invalid.\n")
@@ -3606,7 +6416,7 @@ if(number_of_models>1){
 }
 
 #ccSAR version
-if (exists("zi_correction_table")){
+if (!is.null(zi_correction_table)) {
   ## ccSAR model summaries
   ## ccSAR lm summary save
   if(number_of_models>1){
@@ -3711,7 +6521,7 @@ if (number_of_models > 1) {
 
 dev.off()
 #ccSAR version
-if (exists("zi_correction_table")){
+if (!is.null(zi_correction_table)){
   # ccSAR plot save
   pdf(
     file.path(folder_name2, "ccSAR_models.pdf"),
@@ -3837,6 +6647,7 @@ if (number_of_models > 1) {
 
 dev.off()
 
+if (isTRUE(absolute_age_anchor_available)) {
 # Age-depth
 pdf(
   file.path(folder_name2, "age_depth.pdf"),
@@ -3906,10 +6717,10 @@ print(age_depth_plot)
 dev.off()
 
 #ccSAR version
-if (exists("zi_correction_table")){
+if (!is.null(zi_correction_table)) {
   # Age-uncompacted-depth
   pdf(
-    file.path(folder_name2, "age_unccompacted_depth.pdf"),
+    file.path(folder_name2, "age_uncompacted_depth.pdf"),
     width = 8,
     height = 6
   )
@@ -4044,76 +6855,305 @@ age_mass_depth_plot <- ggplot(
 print(age_mass_depth_plot)
 
 dev.off()
-if (surface_active_zone_check==TRUE){
-  print("CFCS model assumptions violated! This core has a surface active zone, only the relative ages of the sediment layers below the surface active layer could be calculated, not absolute ages")
-  CFCS_table[,5]=NA
 }
-
-if (exists("hit_background") && !hit_background) {
-  print("CFCS model assumptions violated! Supported Pb-210 activity is unknown, CFCS is not a valid model")
+if (!isTRUE(supported_activity_known)) {
+  print(
+    paste(
+      "CFCS model assumptions violated:",
+      "supported Pb-210 activity is unknown.",
+      "CFCS is not a valid model for this dataset."
+    )
+  )
 }
 inventory_completed=FALSE
 missing_inventory_method=read_bool( "Can CFCS be used to complete missing inventory? (True or False) ")
-if (missing_inventory_method==TRUE){
-  missing_inventory=(concentrations_table[(nrow(concentrations_table)),6]*(-decay_const/MAR_final_slope))/decay_const
-  missing_inventory_uncer=missing_inventory*sqrt((decay_const_uncer/decay_const)^2+(MAR_final_err/MAR_final)^2+(concentrations_table[nrow(concentrations_table),7]/concentrations_table[nrow(concentrations_table),6])^2)
-inventory_completed=TRUE
-  }else{
-ref_date_check=read_bool("Do you have an independent chronometer reference date for a sediment layer? (True or False) ")  
-if (ref_date_check==TRUE){
-  ref_date=as.numeric(readline(prompt = "Enter reference age (CE) "))
-  ref_depth=as.numeric(readline(prompt = "Enter reference date depth (cm) "))
-  # Locate the independently dated reference layer
-  Aj_idx <- which(!is.na(concentrations_table[, 1]) & concentrations_table[, 1] == ref_depth)
-  # Reference-layer age
-  delta_t <- numeric_date - ref_date
-  D <- exp(delta_t * decay_const) - 1
-  # Identify rows above and below the reference layer.
-  upper_idx <- if (Aj_idx > 1) {
-    1:(Aj_idx - 1)
+if (missing_inventory_method == TRUE) {
+  
+  bottom_activity <- as.numeric(
+    concentrations_table[nrow(concentrations_table), 6]
+  )
+  
+  bottom_activity_uncer <- as.numeric(
+    concentrations_table[nrow(concentrations_table), 7]
+  )
+  
+  valid_inventory_inputs <- (
+    length(bottom_activity) == 1 &&
+      is.finite(bottom_activity) &&
+      bottom_activity > 0 &&
+      length(bottom_activity_uncer) == 1 &&
+      is.finite(bottom_activity_uncer) &&
+      bottom_activity_uncer >= 0 &&
+      length(MAR_final_slope) == 1 &&
+      is.finite(MAR_final_slope) &&
+      MAR_final_slope < 0 &&
+      length(MAR_final_slope_err) == 1 &&
+      is.finite(MAR_final_slope_err) &&
+      MAR_final_slope_err >= 0
+  )
+  
+  if (!valid_inventory_inputs) {
+    
+    cat(
+      paste(
+        "Missing inventory was not calculated.",
+        "Bottom activity must be finite and positive,",
+        "its uncertainty finite and non-negative,",
+        "the final CFCS slope finite and negative,",
+        "and the slope uncertainty finite and non-negative.\n"
+      )
+    )
+    
   } else {
-    integer(0)
+    
+    missing_inventory <- -bottom_activity / MAR_final_slope
+    
+    missing_inventory_uncer <- missing_inventory * sqrt(
+      (bottom_activity_uncer / bottom_activity)^2 +
+        (MAR_final_slope_err / MAR_final_slope)^2
+    )
+    
+    if (is.finite(missing_inventory) &&
+        is.finite(missing_inventory_uncer) &&
+        missing_inventory > 0 &&
+        missing_inventory_uncer >= 0) {
+      
+      inventory_completed <- TRUE
+      
+    } else {
+      
+      cat(
+        "Missing inventory calculation produced an invalid result; it was not accepted.\n"
+      )
+    }
   }
   
-  lower_idx <- if (Aj_idx < nrow(concentrations_table)) {
-    (Aj_idx + 1):nrow(concentrations_table)
-  } else {
-    integer(0)
-  }
-  # Reference-layer inventory and uncertainty
-  reference_inventory <- concentrations_table[Aj_idx, 10]
-  reference_error <- concentrations_table[Aj_idx, 11]
-  # Measured inventory above the reference layer: delta A
-  A_delta <- sum(concentrations_table[upper_idx, 10],na.rm = TRUE)+0.5*reference_inventory
-  # Uncertainty in A_delta
-  A_delta_error <- sqrt(sum(concentrations_table[upper_idx, 11]^2,na.rm = TRUE)+(0.5*reference_error)^2)
-  # Measured inventory below the reference layer
-  Aj_measured_fraction <- sum(concentrations_table[lower_idx, 10],na.rm = TRUE)+0.5*reference_inventory
-  # Uncertainty in measured inventory below reference
-  Aj_measured_error <- sqrt(sum(concentrations_table[lower_idx, 11]^2,na.rm = TRUE)+(0.5 * reference_error)^2)
-  # Calculate complete inventory below the reference horizon
-  Aj_calculated <- A_delta / D
-  # Uncertainty in Aj_calculated
-  Aj_calculated_error <-A_delta_error / D
-  # Covariance between Aj_calculated and Aj_measured_fraction
-  covariance_calc_measured <-reference_error^2 / (4 * D)
-  # Missing inventory
-  missing_inventory <-Aj_calculated - Aj_measured_fraction
-  missing_inventory_variance <-Aj_calculated_error^2 +Aj_measured_error^2 -2 * covariance_calc_measured
-  # Prevent tiny negative values from floating-point round-off
-  missing_inventory_variance <-max(0, missing_inventory_variance)
-  missing_inventory_uncer <-sqrt(missing_inventory_variance)
-  
-inventory_completed=TRUE
+} else {
+  has_known_age <- read_bool("Does one of your intervals have an independent age marker? (True or False) ")
+  if (has_known_age) {
+    if (absolute_age_anchor_available==FALSE){
+      valid_depth <- FALSE
+      
+      while (!valid_depth) {
+        
+        known_age_depth <- suppressWarnings(
+          as.numeric(
+            readline(
+              prompt = "Enter marker depth (cm): "
+            )
+          )
+        )
+        
+        if (length(known_age_depth) != 1 ||
+            !is.finite(known_age_depth) ||
+            known_age_depth < 0) {
+          
+          cat(
+            "Enter a finite, non-negative marker depth.\n"
+          )
+          
+          next
+        }
+        
+        depth_tolerance <- max(
+          1e-8,
+          abs(known_age_depth) * 1e-8
+        )
+        
+        matching_rows <- which(
+          is.finite(CFCS_table$zi) & is.finite(CFCS_table$`Time yr`) &
+            abs(CFCS_table$zi - known_age_depth) <= depth_tolerance
+        )
+        
+        if (length(matching_rows) != 1) {
+          
+          cat(
+            "The entered depth must match exactly one modeled interval midpoint.\n"
+          )
+          
+          next
+        }
+        
+        marker_row <- matching_rows
+        
+        valid_depth <- TRUE
+      }
+      
+      valid_chronometer <- FALSE
+      
+      while (!valid_chronometer) {
+        
+        known_age_CE <- suppressWarnings(
+          as.numeric(
+            readline(
+              prompt = "Enter marker age (CE): "
+            )
+          )
+        )
+        
+        if (length(known_age_CE) != 1 ||
+            !is.finite(known_age_CE) ||
+            known_age_CE > numeric_date) {
+          
+          cat(
+            "Enter a finite marker age no later than the collection date.\n"
+          )
+          
+        } else {
+          
+          valid_chronometer <- TRUE
+        }
+      }
+    }
+    # Locate the independently dated reference layer
+    Aj_idx <- which(!is.na(concentrations_table[, 1]) & concentrations_table[, 1] == known_age_depth)
+    if (length(Aj_idx) != 1L ||
+        !is.finite(Aj_idx)) {
+      stop(
+        "The reference depth must match exactly one row in concentrations_table.",
+        call. = FALSE
+      )
+    }
+    # Reference-layer age
+    delta_t <- numeric_date - known_age_CE
+    D <- exp(delta_t * decay_const) - 1
+    if (length(ref_date) != 1L ||
+        !is.finite(ref_date) ||
+        !is.finite(numeric_date) ||
+        !is.finite(decay_const) ||
+        decay_const <= 0 ||
+        !is.finite(delta_t) ||
+        delta_t <= 0 ||
+        !is.finite(D) ||
+        D <= 0) {
+      stop(
+        "The reference date, collection date, or decay constant is invalid for the missing-inventory calculation.",
+        call. = FALSE
+      )
+    }
+    # Identify rows above and below the reference layer.
+    upper_idx <- if (Aj_idx > 1) {
+      1:(Aj_idx - 1)
+    } else {
+      integer(0)
+    }
+    
+    lower_idx <- if (Aj_idx < nrow(concentrations_table)) {
+      (Aj_idx + 1):nrow(concentrations_table)
+    } else {
+      integer(0)
+    }
+    # Reference-layer inventory and uncertainty
+    reference_inventory <- concentrations_table[Aj_idx, 10]
+    reference_error <- concentrations_table[Aj_idx, 11]
+    # Measured inventory above the reference layer: delta A
+    A_delta <- sum(concentrations_table[upper_idx, 10],na.rm = TRUE)+0.5*reference_inventory
+    # Uncertainty in A_delta
+    A_delta_error <- sqrt(sum(concentrations_table[upper_idx, 11]^2,na.rm = TRUE)+(0.5*reference_error)^2)
+    # Measured inventory below the reference layer
+    Aj_measured_fraction <- sum(concentrations_table[lower_idx, 10],na.rm = TRUE)+0.5*reference_inventory
+    # Uncertainty in measured inventory below reference
+    Aj_measured_error <- sqrt(sum(concentrations_table[lower_idx, 11]^2,na.rm = TRUE)+(0.5 * reference_error)^2)
+    # Calculate complete inventory below the reference horizon
+    Aj_calculated <- A_delta / D
+    # Uncertainty in Aj_calculated
+    Aj_calculated_error <-A_delta_error / D
+    # Covariance between Aj_calculated and Aj_measured_fraction
+    covariance_calc_measured <-reference_error^2 / (4 * D)
+    # Missing inventory
+    missing_inventory <-Aj_calculated - Aj_measured_fraction
+    missing_inventory_variance <-Aj_calculated_error^2 +Aj_measured_error^2 -2 * covariance_calc_measured
+    # Prevent tiny negative values from floating-point round-off
+    variance_tolerance <- 1e-10 * max(
+      1,
+      abs(Aj_calculated_error^2),
+      abs(Aj_measured_error^2),
+      abs(2 * covariance_calc_measured)
+    )
+    
+    if (!is.finite(missing_inventory_variance) ||
+        missing_inventory_variance < -variance_tolerance) {
+      stop(
+        "Missing-inventory variance is materially negative; check the uncertainty and covariance calculations.",
+        call. = FALSE
+      )
+    }
+    
+    missing_inventory_variance <- max(
+      0,
+      missing_inventory_variance
+    )
+    missing_inventory_uncer <-sqrt(missing_inventory_variance)
+    inventory_completed=TRUE
   }else{
-ind_MAR_check=read_bool("Do you have an independent estimate of MAR at the bottom of the sediment core? (True or False) ")
-if (ind_MAR_check==TRUE){
-  independent_MAR_num=as.numeric(readline(prompt = "Enter MAR (g/(cm^2 yr)) "))
-  independent_MAR_num_uncer=as.numeric(readline(prompt = "Enter MAR uncertainty (g/(cm^2 yr)) "))
-  missing_inventory=(concentrations_table[(nrow(concentrations_table)),6]*(independent_MAR_num))/decay_const
-  missing_inventory_uncer=missing_inventory*sqrt((decay_const_uncer/decay_const)^2+(independent_MAR_num_uncer/independent_MAR_num)^2+(concentrations_table[nrow(concentrations_table),7]/concentrations_table[nrow(concentrations_table),6])^2)
-inventory_completed=TRUE
-  }
+    ind_MAR_check <- read_bool(
+      "Do you have an independent estimate of MAR at the bottom of the sediment core? (True or False) "
+    )
+    
+    if (ind_MAR_check == TRUE) {
+      
+      independent_MAR_valid <- FALSE
+      
+      while (!independent_MAR_valid) {
+        independent_MAR_num <- suppressWarnings(
+          as.numeric(readline(prompt = "Enter MAR (g/(cm^2 yr)): "))
+        )
+        
+        if (length(independent_MAR_num) != 1 ||
+            !is.finite(independent_MAR_num) ||
+            independent_MAR_num <= 0) {
+          print("MAR must be a finite, positive number.")
+        } else {
+          independent_MAR_valid <- TRUE
+        }
+      }
+      
+      independent_MAR_uncer_valid <- FALSE
+      
+      while (!independent_MAR_uncer_valid) {
+        independent_MAR_num_uncer <- suppressWarnings(
+          as.numeric(readline(prompt = "Enter MAR uncertainty (g/(cm^2 yr)): "))
+        )
+        
+        if (length(independent_MAR_num_uncer) != 1 ||
+            !is.finite(independent_MAR_num_uncer) ||
+            independent_MAR_num_uncer < 0) {
+          print("MAR uncertainty must be finite and non-negative.")
+        } else {
+          independent_MAR_uncer_valid <- TRUE
+        }
+      }
+      
+      bottom_activity <- concentrations_table[
+        nrow(concentrations_table), 6
+      ]
+      
+      bottom_activity_uncer <- concentrations_table[
+        nrow(concentrations_table), 7
+      ]
+      
+      if (!is.finite(bottom_activity) ||
+          bottom_activity <= 0 ||
+          !is.finite(bottom_activity_uncer) ||
+          bottom_activity_uncer < 0 ||
+          !is.finite(decay_const) ||
+          decay_const <= 0 ||
+          !is.finite(decay_const_uncer) ||
+          decay_const_uncer < 0) {
+        stop("Invalid activity or decay-constant values for independent-MAR missing-inventory calculation.")
+      }
+      
+      missing_inventory <-
+        bottom_activity * independent_MAR_num / decay_const
+      
+      missing_inventory_uncer <- missing_inventory * sqrt(
+        (decay_const_uncer / decay_const)^2 +
+          (independent_MAR_num_uncer / independent_MAR_num)^2 +
+          (bottom_activity_uncer / bottom_activity)^2
+      )
+      
+      inventory_completed <- TRUE
+    }
 }
 }
 if (inventory_completed==FALSE){
@@ -4125,7 +7165,7 @@ finish_CFCS=read_bool("CFCS modeling complete. Continue to CF? (True or False) "
 #start of CF section
 if (finish_CFCS==TRUE){
 #create CF table and begin populating it
-CF_table=array(data=NA, dim=c((nrow(mass_table)-1),17), dimnames=list(NULL,c("Top of Interval z(i) cm", "Mid Depth zi cm","Inventory delta Ai dpm/cm^2","Inventory Uncertainty u(delta Ai) dpm/cm^2","Inventory Below A(i) dpm/cm^2","Inventory Below Uncertainty u(A(i)) dpm/cm^2","Age t(i) yr","Age Uncertainty u(t(i)) yr","Year CE","Mass Accumulation Rate r(i) g/(cm^2 yr)","Mass Accumulation Rate Uncertainty u(r(i)) g/(cm^2 yr)","Dry Bulk Density Section ri g/cm^3","Dry Bulk Density Section Uncertainty u(ri) g/cm^3","Dry Bulk Density Layer r(i) g/cm^3","Dry Bulk Density Layer Uncertainty u(r(i)) g/cm^3","Sediment Accumulation Rate s(i) cm/yr","Sediment Accumulation Rate Uncertainty U(s(i)) cm/yr")))
+CF_table=array(data=NA, dim=c(nrow(mass_table),17), dimnames=list(NULL,c("Top of Interval z(i) cm", "Mid Depth zi cm","Inventory delta Ai dpm/cm^2","Inventory Uncertainty u(delta Ai) dpm/cm^2","Inventory Below A(i) dpm/cm^2","Inventory Below Uncertainty u(A(i)) dpm/cm^2","Age t(i) yr","Age Uncertainty u(t(i)) yr","Year CE","Mass Accumulation Rate r(i) g/(cm^2 yr)","Mass Accumulation Rate Uncertainty u(r(i)) g/(cm^2 yr)","Dry Bulk Density Section ri g/cm^3","Dry Bulk Density Section Uncertainty u(ri) g/cm^3","Dry Bulk Density Layer r(i) g/cm^3","Dry Bulk Density Layer Uncertainty u(r(i)) g/cm^3","Sediment Accumulation Rate s(i) cm/yr","Sediment Accumulation Rate Uncertainty U(s(i)) cm/yr")))
 colnames(CF_table) <- gsub("delta", "\u0394", colnames(CF_table))
 CF_table[,1:2]=mass_table[1:nrow(CF_table),1:2]
 CF_table[1:nrow(concentrations_table),3]=concentrations_table[,10]
@@ -4177,7 +7217,20 @@ if (has_DBD_0==TRUE){
 }else{
 
 DBD_layer_table=array(data=NA, dim=c(10,2), dimnames=list(NULL, c("zi","DBDi")))
+measured_rows <- seq(2, nrow(concentrations_table), by = 2)
 
+if (length(measured_rows) < 10) {
+  stop(
+    paste0(
+      "At least 10 measured sediment intervals are required ",
+      "for the current surface DBD model-selection design. ",
+      "Only ",
+      length(measured_rows),
+      " measured intervals are available."
+    ),
+    call. = FALSE
+  )
+}
 # Construct the first 10 interval records
 DBD_layer_table <- data.frame(
   zi = mass_table[seq(2, 20, by = 2), 2],
@@ -4265,8 +7318,15 @@ print(DBD_layer_table)
 print(model_summaries_surf_DBD[,-(2:3)])
 selection_complete=FALSE
 while (selection_complete==FALSE){
+  model_exists=FALSE
+  while(model_exists==FALSE){
   best_model_index=readline(prompt = "Select model (1-8) ")
-  
+  if (result[best_model_index,"Status"]!="Fitted"){
+    print("invalid model selected!")
+  }else{
+    model_exists=TRUE
+  }
+  }
   # Step 3: Retrieve the corresponding model
   best_model <- DBD_layer_model_list[[best_model_index]]
   
@@ -4314,7 +7374,7 @@ for (i in 1:(nrow(CF_table)-2)){
     CF_table[i,17]=CF_table[i,16]*sqrt((CF_table[i,11]/CF_table[i,10])^2+(CF_table[i,15]/CF_table[i,14])^2)
   }
 }
-if (exists("zi_correction_table")){
+if (!is.null(zi_correction_table)) {
 # ============================================================
 # CF/CRS LAYER-LEVEL COMPACTION CORRECTION
 # ============================================================
@@ -5364,11 +8424,11 @@ print(CF_CFCS_comp_plot_z)
 dev.off()
 #mass depth comparison plot
 # CF table for mass depth plot
-CF_comp_md_table=as.matrix(array(data=NA, dim=c((nrow(concentrations_table)/2),2)))
+CF_comp_md_table=as.matrix(array(data=NA, dim = c(n_measured_intervals, 2)))
 CF_comp_md_table[,1]=na.omit(mass_table[1:(nrow(CF_comp_md_table)*2),10])
 CF_comp_md_table[,2]=na.omit(CF_table[1:(nrow(CF_comp_md_table)*2),9])
 #CFCS table for mass depth plot
-CFCS_comp_md_table=as.matrix(array(data=NA, dim=c((nrow(concentrations_table)/2),2)))
+CFCS_comp_md_table=as.matrix(array(data=NA, dim = c(n_measured_intervals, 2)))
 CFCS_comp_md_table[,1]=na.omit(mass_table[1:(nrow(CFCS_comp_md_table)*2),8])
 CFCS_comp_md_table[,2]=na.omit(CFCS_table[,5])
 #make the plot
@@ -5475,7 +8535,7 @@ atm_flux_uncer=atm_flux*sqrt((as.numeric(CF_table[1,6])/as.numeric(CF_table[1,5]
 print(atm_flux)
 if (est_local_flux==TRUE){
   # Combined uncertainty
-  combined_unc <- sqrt(atm_flux_uncer^2 + flux_est_uncer^2)
+  combined_unc <- sqrt(atm_flux_uncer^2 + flux_est_unc^2)
   
   # Normalized difference
   Z_scr<- abs(atm_flux - flux_est) / combined_unc
@@ -5485,7 +8545,7 @@ if (est_local_flux==TRUE){
   
   # Results
   print("Z score")
-  print(Z)
+  print(Z_scr)
   print("p value")
   print(p_value)
   
@@ -6078,11 +9138,21 @@ mat_accum_finished=TRUE
 while (mat_accum_finished==TRUE){
   
   if (material_accum_opt==TRUE){
+    material_form_correct=FALSE
+    while (material_form_correct==FALSE){
     print("select material data")
     file_path_new_mat=file.choose()
     material_filepaths=c(material_filepaths,file_path_new_mat)
     new_mat_dat <- read_excel(file_path_new_mat, col_names = TRUE, col_types = "numeric", .name_repair = "unique_quiet")
     new_mat_dat=as.matrix(new_mat_dat)
+    
+    if (ncol(new_mat_dat)==2){
+      material_form_correct=TRUE
+    }else{
+        print("incorrect number of columns!")
+      }
+    }
+    }
     new_mat_table=array(NA, dim=c((nrow(new_mat_dat)*2),21))
     first_entry=readline(prompt = "Label your material of interest and provide units (g/g) or (p/g)")
     second_entry <- sub(
@@ -6635,7 +9705,7 @@ while (mat_accum_finished==TRUE){
       list(Sheet1 = as.data.frame(new_mat_table)),
       path = file.path(folder_path, file_name)
     )
-  }
+  
   mat_accum_finished=read_bool("Accumulation rate calculations complete. Do you wish to calculate accumulation rates for another material (True or False) ")
 }
 
@@ -6643,4 +9713,7 @@ while (mat_accum_finished==TRUE){
 print("modeling complete!")
 
 save.image(file = "pb210analysis_environment.RData")
+to_clear=read_bool("Clear R environment? (True or False) ")
+if (to_clear==TRUE){
 rm(list = ls(all.names = TRUE))
+}
